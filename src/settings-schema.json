@@ -1,0 +1,21 @@
+{
+  "id": "movestar",
+  "label": "Movestar",
+  "items": [
+    { "key": "callsign", "label": "Call sign", "type": "string", "default": "" },
+    {
+      "key": "password",
+      "label": "AllStarLink portal password",
+      "type": "password",
+      "help": "The password you use to sign in at",
+      "help_url": "https://www.allstarlink.org/"
+    },
+    {
+      "key": "favorites",
+      "label": "Favorite nodes, one per line: node number | name",
+      "type": "textarea",
+      "rows": 8,
+      "default": ""
+    }
+  ]
+}

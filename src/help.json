@@ -1,0 +1,65 @@
+{
+  "title": "Movestar",
+  "children": [
+    {
+      "title": "Getting started",
+      "lines": [
+        "In Schwung Manager",
+        "set your call sign,",
+        "AllStarLink portal",
+        "password and your",
+        "favorite nodes.",
+        "",
+        "Pick a node, then",
+        "choose Connect."
+      ]
+    },
+    {
+      "title": "Controls",
+      "lines": [
+        "Jog: choose item",
+        "Click: change or",
+        " run it",
+        "Play: talk",
+        "Bottom pads: talk",
+        "Delete: disconnect",
+        "Back: run in",
+        " background",
+        "Shift+Back: quit"
+      ]
+    },
+    {
+      "title": "Talking",
+      "lines": [
+        "Wait for the tone,",
+        "then speak. A second",
+        "tone marks the end.",
+        "",
+        "Latching: press to",
+        "talk, press again",
+        "to stop.",
+        "Momentary: hold to",
+        "talk.",
+        "",
+        "Three low beeps mean",
+        "Movestar stopped",
+        "transmitting itself,",
+        "for example after 3",
+        "minutes."
+      ]
+    },
+    {
+      "title": "Background",
+      "lines": [
+        "Back keeps you",
+        "connected while you",
+        "use Move. You cannot",
+        "talk until you",
+        "return.",
+        "",
+        "Opening another tool",
+        "disconnects Movestar."
+      ]
+    }
+  ]
+}

@@ -1,0 +1,129 @@
+/* The plugin against a fake host, with the login step stubbed out. Calls to a
+ * real node are in tests/net. */
+#include "check.h"
+#include "plugin_api_v1.h"
+
+#include <time.h>
+#include <unistd.h>
+
+plugin_api_v2_t *move_plugin_init_v2(const host_api_v1_t *host);
+
+static uint8_t mailbox[4096];
+static plugin_api_v2_t *api;
+static void *inst;
+static int16_t out[256];
+
+static void quiet(const char *msg) { (void)msg; }
+static void set(const char *k, const char *v) { api->set_param(inst, k, v); }
+
+static const char *field(const char *key) {
+    static char buf[1024], value[128];
+    char want[32], all[1026];
+    CHECK(api->get_param(inst, "status", buf, sizeof(buf)) > 0);
+    snprintf(want, sizeof(want), ";%s=", key);
+    snprintf(all, sizeof(all), ";%s", buf);
+    char *p = strstr(all, want);
+    CHECK(p);
+    p += strlen(want);
+    snprintf(value, sizeof(value), "%.*s", (int)strcspn(p, ";"), p);
+    return value;
+}
+
+static int render_peak(int blocks) {
+    int peak = 0;
+    for (int b = 0; b < blocks; b++) {
+        api->render_block(inst, out, 128);
+        for (int i = 0; i < 256; i++) peak = abs(out[i]) > peak ? abs(out[i]) : peak;
+        usleep(200);
+    }
+    return peak;
+}
+
+static void wait_for(const char *key, const char *want) {
+    for (int i = 0; i < 400; i++) {
+        if (strcmp(field(key), want) == 0) return;
+        usleep(5000);
+    }
+    fprintf(stderr, "timed out: %s=%s, have %s\n", key, want, field(key));
+    exit(1);
+}
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+int main(void) {
+    host_api_v1_t host = {0};
+    host.sample_rate = 44100;
+    host.frames_per_block = 128;
+    host.mapped_memory = mailbox;
+    host.audio_in_offset = MOVE_AUDIO_IN_OFFSET;
+    host.log = quiet;
+    int16_t *in = (int16_t *)(mailbox + MOVE_AUDIO_IN_OFFSET);
+    for (int i = 0; i < 256; i++) in[i] = 20000;
+
+    api = move_plugin_init_v2(&host);
+    CHECK(api && api->api_version == 2);
+    inst = api->create_instance("/nonexistent", NULL);
+    CHECK(inst);
+    char small[8];
+    CHECK(api->get_param(inst, "status", small, sizeof(small)) == -1);
+    CHECK(api->get_param(inst, "nope", small, sizeof(small)) == -1);
+    CHECK(strcmp(field("link"), "0") == 0);
+
+    /* keyed while not connected: silence out, no transmit, now or later */
+    set("host_state", "0,1");
+    CHECK(render_peak(100) == 0);
+    CHECK(strcmp(field("tx"), "0") == 0 && strcmp(field("rel"), "0") == 0);
+
+    /* nonsense is ignored */
+    set("connect", "12");
+    set("connect", "abc123");
+    set("connect", "0123456");
+    set("host_state", "x");
+    set("bogus", "1");
+    usleep(30000);
+    CHECK(strcmp(field("link"), "0") == 0 && strcmp(field("ev"), "0") == 0);
+
+    /* a failing login is reported, and nothing keys */
+    set("connect", "506316");
+    wait_for("msg", "No test node");
+    CHECK(strcmp(field("link"), "0") == 0 && strcmp(field("failed"), "1") == 0);
+    CHECK(strcmp(field("node"), "506316") == 0);
+
+    /* disconnect abandons a login in progress */
+    setenv("MV_TEST_DIAL_DELAY_MS", "5000", 1);
+    set("connect", "506318");
+    wait_for("link", "1");
+    set("disconnect", "1");
+    wait_for("link", "0");
+    CHECK(strcmp(field("msg"), "Disconnected") == 0 && strcmp(field("failed"), "0") == 0);
+
+    /* a node that never answers: unload still hangs up and returns quickly */
+    setenv("MV_TEST_DIAL_DELAY_MS", "0", 1);
+    setenv("MV_TEST_NODE_HOST", "127.0.0.1", 1);
+    setenv("MV_TEST_NODE_PORT", "9", 1);
+    setenv("MV_TEST_TOKEN", "t", 1);
+    set("connect", "506316");
+    wait_for("link", "2");
+    set("host_state", "0,2");
+    CHECK(render_peak(50) == 0);
+    double t0 = now();
+    api->destroy_instance(inst);
+    CHECK(now() - t0 < 1.5);
+
+    /* unload while a login is still running */
+    setenv("MV_TEST_DIAL_DELAY_MS", "60000", 1);
+    inst = api->create_instance("/x", NULL);
+    set("connect", "506316");
+    wait_for("link", "1");
+    t0 = now();
+    api->destroy_instance(inst);
+    CHECK(now() - t0 < 1.5);
+
+    for (int i = 0; i < 20; i++) api->destroy_instance(api->create_instance("/x", NULL));
+    puts("ok");
+    return 0;
+}

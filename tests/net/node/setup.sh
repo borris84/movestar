@@ -1,0 +1,52 @@
+#!/bin/sh
+# Adapt the stock configuration for testing:
+#  - the [allstar-public] dialplan stays as shipped, except that the call to the
+#    AllStarLink token service is replaced by a comparison with a fixed token;
+#  - nothing registers with or reports to the real network.
+set -eu
+cd /etc/asterisk
+GOOD=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+grep -q 'api.allstarlink.org/v1/appauth/validate' extensions.conf
+sed -i "s#same => n,Set(RESP=\${CURL(https://api.allstarlink.org/v1/appauth/validate?t=\${TOKEN}&u=\${CALLSIGN})})#same => n,NoOp(login name \${CALLERID(name)} node \${CALLERID(num)})\n\tsame => n,Set(RESP=\${IF(\$[\"\${TOKEN}\" = \"$GOOD\"]?OHYES\${TOUPPER(\${CALLSIGN})}:?)})#" extensions.conf
+! grep -v '^[[:space:]]*;' extensions.conf | grep -q 'api.allstarlink.org'
+
+cat > iax.conf <<'IAX'
+[general]
+bindport = 4569
+disallow = all
+allow = ulaw
+allow = adpcm
+allow = gsm
+jitterbuffer = yes
+forcejitterbuffer = yes
+dropcount = 2
+maxjitterbuffer = 1000
+maxjitterinterps = 10
+resyncthreshold = 500
+maxexcessbuffer = 80
+minexcessbuffer = 10
+jittershrinkrate = 1
+autokill = yes
+delayreject = yes
+
+; as shipped by AllStarLink
+[allstar-public]
+type = user
+context = allstar-public
+auth = md5
+secret = allstar
+disallow = all
+requirecalltoken = no
+allow = ulaw
+allow = adpcm
+allow = gsm
+IAX
+
+sed -i 's/^require = res_rpt_http_registrations.so/noload = res_rpt_http_registrations.so/; s/^load\( *\)= chan_simpleusb.so/noload = chan_simpleusb.so/; s/^load\( *\)= chan_usbradio.so/noload = chan_usbradio.so/' modules.conf
+printf '\n[modules](+)\nload = app_mixmonitor.so\n' >> modules.conf
+sed -i 's/^\(statpost_url\)/;\1/' rpt.conf
+
+# no radio hardware: node 1999 becomes a hub
+sed -i 's#^\([[:space:]]*rxchannel[[:space:]]*=[[:space:]]*\)SimpleUSB/1999#\1Local/pseudo#' rpt.conf
+! grep -v '^[[:space:]]*;' rpt.conf | grep -q 'rxchannel[[:space:]]*=[[:space:]]*SimpleUSB'

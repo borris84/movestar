@@ -1,0 +1,21 @@
+{
+  "id": "movestar",
+  "name": "Movestar",
+  "abbrev": "MSTR",
+  "version": "0.1.0",
+  "description": "AllStarLink client for Move: connect to a node, listen in the background, and talk.",
+  "component_type": "tool",
+  "dsp": "dsp.so",
+  "ui": "ui.js",
+  "api_version": 2,
+  "tool_config": {
+    "interactive": true,
+    "skip_file_browser": true,
+    "overtake": true
+  },
+  "capabilities": {
+    "audio_out": true,
+    "suspend_keeps_js": true,
+    "suspend_self_managed": true
+  }
+}

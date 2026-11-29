@@ -1,0 +1,11 @@
+build/
+dist/
+*.o
+*.so
+.DS_Store
+.claude/
+
+# Device-side user data; must never be committed
+config.json
+secrets/
+state/
