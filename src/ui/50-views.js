@@ -2,7 +2,7 @@
 
 /* A view is {title(), items(), intro?(), footer?, node?}. An item is
  * {label(), value(), click(), spoken?(), spokenLabel?, name?(), silent?,
- * move?(step), node?}. Items are rebuilt on every use, so lists follow the
+ * move?(step), step?(direction), param?, node?}. Items are rebuilt on every use, so lists follow the
  * data behind them. */
 let stack = []; /* [{view, selected}], home at the bottom */
 
@@ -41,6 +41,7 @@ function goBack() {
 
 function goHomeQuiet() {
     stack.length = 1;
+    frame().editing = false;
     needsRedraw = true;
 }
 
@@ -75,16 +76,28 @@ function submenu(label, view, spokenLabel) {
     };
 }
 
-/* A menu item whose click steps through a list of choices. */
-function cycle(label, key, names, spokenNames) {
+/* Opens an item to be changed with the wheel; a click or Back closes it. */
+function adjust(name) {
+    frame().editing = true;
+    sayNav('Adjusting ' + name + ', ' + selectedItem().spoken() + '. Turn, then click');
+}
+
+/* A setting kept as a place in a list of choices: click, turn either way, click.
+ * o: {label, spokenLabel?, key, names, spokenNames?, changed()} */
+function choiceItem(o) {
     return {
-        label: () => label,
-        value: () => names[settings[key]],
-        spoken: () => (spokenNames || names)[settings[key]],
-        click: () => {
-            settings[key] = (settings[key] + 1) % names.length;
-            reconfigure();
-        }
+        label: () => o.label,
+        spokenLabel: o.spokenLabel,
+        value: () => o.names[settings[o.key]],
+        spoken: () => (o.spokenNames || o.names)[settings[o.key]],
+        click: () => adjust(o.spokenLabel || o.label),
+        step: (direction) => {
+            const to = Math.max(0, Math.min(o.names.length - 1, settings[o.key] + direction));
+            if (to === settings[o.key]) return;
+            settings[o.key] = to;
+            o.changed();
+        },
+        silent: true
     };
 }
 
@@ -435,13 +448,19 @@ const CODEC_VIEW = {
     items: () => CODEC_ITEMS
 };
 
+/* A sound or level the DSP uses. */
+function soundItem(label, key, names, spokenNames) {
+    return choiceItem({ label: label, key: key, names: names, spokenNames: spokenNames,
+        changed: () => audioChanged(true) });
+}
+
+const LEVEL_NAMES = LEVELS.map((v) => v + ' dB');
+const LEVEL_SPOKEN = LEVELS.map((v) => 'minus ' + (-v) + ' decibels');
 const SOUND_ITEMS = [
-    cycle('Key sound', 'keySound', KEY_SOUNDS),
-    cycle('Key level', 'keyLevel', LEVELS.map((v) => v + ' dB'),
-        LEVELS.map((v) => 'minus ' + (-v) + ' decibels')),
-    cycle('End sound', 'endSound', END_SOUNDS),
-    cycle('End level', 'endLevel', LEVELS.map((v) => v + ' dB'),
-        LEVELS.map((v) => 'minus ' + (-v) + ' decibels')),
+    soundItem('Key sound', 'keySound', KEY_SOUNDS),
+    soundItem('Key level', 'keyLevel', LEVEL_NAMES, LEVEL_SPOKEN),
+    soundItem('End sound', 'endSound', END_SOUNDS),
+    soundItem('End level', 'endLevel', LEVEL_NAMES, LEVEL_SPOKEN),
     done()
 ];
 const SOUND_VIEW = {
@@ -467,16 +486,14 @@ function onOff(label, spokenLabel, key, changed) {
 }
 
 const OPTION_ITEMS = [
-    {
-        label: () => 'Time limit',
+    choiceItem({
+        label: 'Time limit',
         spokenLabel: 'Transmit time limit',
-        value: () => TIME_LIMITS[settings.limit] + ' s',
-        spoken: () => TIME_LIMITS[settings.limit] + ' seconds',
-        click: () => {
-            settings.limit = (settings.limit + 1) % TIME_LIMITS.length;
-            reconfigure();
-        }
-    },
+        key: 'limit',
+        names: TIME_LIMITS.map((v) => v + ' s'),
+        spokenNames: TIME_LIMITS.map((v) => v + ' seconds'),
+        changed: () => audioChanged(true)
+    }),
     onOff('Reconnect', 'Reconnect a lost connection', 'reconnect', () => cancelRetry()),
     onOff('Announce', 'Announce nodes and messages', 'announce', () => resetAnnouncements()),
     done()
@@ -490,6 +507,42 @@ const OPTION_VIEW = {
 
 /* ---- home ----------------------------------------------------------------- */
 
+/* The node that Connect calls: click, turn either way, click. The choices are
+ * taken at the first click, so that the one it started on can be returned to. */
+function nodeChooser() {
+    let choices = [];
+    return {
+        label: () => 'Node',
+        value: () => settings.node ? nodeText(settings.node) : 'None',
+        spoken: () => settings.node ? speakNode(settings.node).replace(/^node /, '')
+            : 'none. Choose Quick connect',
+        click: () => {
+            choices = nodeChoices();
+            if (choices.length < 2) {
+                sayNav(describe(selectedItem()));
+                return;
+            }
+            adjust('node');
+        },
+        step: (direction) => {
+            const at = choices.indexOf(settings.node);
+            const to = Math.max(0, Math.min(choices.length - 1, at + direction));
+            if (to === at) return;
+            settings.node = choices[to];
+            saveSoon();
+        },
+        silent: true
+    };
+}
+
+/* A new talk mode lets go of whatever the old one was holding. */
+function pttItem(label, key, modes) {
+    return choiceItem({ label: label, key: key, names: modes, changed: () => {
+        releaseAll();
+        saveSoon();
+    } });
+}
+
 const HOME_ITEMS = [
     {
         label: () => 'Status',
@@ -499,13 +552,7 @@ const HOME_ITEMS = [
             (num('link') === LINK_IDLE || !status.node ? '' : ', ' + speakNode(status.node)),
         click: () => {}
     },
-    {
-        label: () => 'Node',
-        value: () => settings.node ? nodeText(settings.node) : 'None',
-        spoken: () => settings.node ? speakNode(settings.node).replace(/^node /, '')
-            : 'none. Choose Quick connect',
-        click: () => nextNode()
-    },
+    nodeChooser(),
     {
         label: () => num('link') === LINK_IDLE ? 'Connect' : 'Disconnect',
         value: () => '',
@@ -514,24 +561,8 @@ const HOME_ITEMS = [
     },
     submenu('Quick connect', QUICK_VIEW),
     submenu('Link', LINK_VIEW),
-    {
-        label: () => 'Play PTT',
-        value: () => PLAY_MODES[settings.play],
-        click: () => {
-            releaseAll();
-            settings.play = (settings.play + 1) % PLAY_MODES.length;
-            saveSettings();
-        }
-    },
-    {
-        label: () => 'Pad PTT',
-        value: () => PAD_MODES[settings.pad],
-        click: () => {
-            releaseAll();
-            settings.pad = (settings.pad + 1) % PAD_MODES.length;
-            saveSettings();
-        }
-    },
+    pttItem('Play PTT', 'play', PLAY_MODES),
+    pttItem('Pad PTT', 'pad', PAD_MODES),
     submenu('Audio', AUDIO_VIEW),
     submenu('Recording', RECORD_VIEW),
     submenu('Codecs', CODEC_VIEW),

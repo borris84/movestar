@@ -218,8 +218,27 @@ assert.equal(spoken[0], 'Movestar. node 5 0 6 3 1 6, Newsline');
 goto(1);
 assert.equal(last(), 'Node: 5 0 6 3 1 6, Newsline');
 click();
-assert.equal(last(), 'Node: 5 0 6 3 1 8');
+assert.equal(last(), 'Adjusting node, 5 0 6 3 1 6, Newsline. Turn, then click');
+turn(1);
+assert.equal(last(), '5 0 6 3 1 8');
+turn(1);
+assert.equal(last(), '5 0 6 3 1 8', 'it stops at the end');
+turn(-1);
+assert.equal(last(), '5 0 6 3 1 6, Newsline');
 click();
+assert.equal(last(), 'Node: 5 0 6 3 1 6, Newsline');
+turn(1);
+assert.match(last(), /^Connect/, 'after the second click the wheel moves again');
+turn(-1);
+click(); turn(1); midi(0xB0, 51, 127); /* Back */
+assert.equal(last(), 'Node: 5 0 6 3 1 8', 'Back closes it too and keeps the choice');
+/* leaving by a button closes it */
+click(); midi(0xB0, 43, 127); midi(0xB0, 51, 127); /* track 1, Back */
+turn(1);
+assert.match(last(), /^Connect/);
+turn(-1); click(); turn(-1); click();
+now += 1000;
+tick();
 assert.equal(JSON.parse(files[SETTINGS]).node, '506316');
 assert.ok(!files[DIR + '/config.json'].includes('"node"'), 'the Manager file is not rewritten');
 
@@ -310,14 +329,28 @@ play(true); play(false);
 
 /* mode settings are separate and saved */
 goto(5); click();
+assert.equal(last(), 'Adjusting Play PTT, Latching. Turn, then click');
+turn(1);
+assert.equal(last(), 'Momentary');
+click();
 assert.equal(last(), 'Play PTT: Momentary');
 play(true); assert.ok(keyed() > 0); play(false); assert.equal(keyed(), 0);
-goto(5); click();
+goto(5); click(); turn(1); turn(1);
+assert.equal(last(), 'Off', 'it stops at the end');
+turn(-1);
+assert.equal(last(), 'Momentary', 'and goes back the other way');
+turn(1); click();
 assert.equal(last(), 'Play PTT: Off');
 play(true); assert.equal(keyed(), 0); play(false);
-goto(6); click();
+goto(6); click(); turn(1); click();
 assert.equal(last(), 'Pad PTT: Latching');
 pad(true); pad(false); assert.ok(keyed() > 0); pad(true); pad(false); assert.equal(keyed(), 0);
+/* changing the mode lets go of a latched transmission */
+pad(true); pad(false); assert.ok(keyed() > 0);
+click(); turn(-1); assert.equal(keyed(), 0);
+turn(1); click();
+now += 1000;
+tick();
 const stored = () => JSON.parse(files[SETTINGS]);
 assert.deepEqual([stored().node, stored().play, stored().pad, stored().audio.duck],
     ['506316', 2, 1, 12]);
@@ -445,11 +478,19 @@ goto(10);
 click();
 assert.match(last(), /^Sounds\. Key sound: Blip/);
 click();
-assert.equal(last(), 'Key sound: Click');
+assert.equal(last(), 'Adjusting Key sound, Blip. Turn, then click');
 turn(1); click();
+assert.equal(last(), 'Key sound: Click');
+turn(1); click(); turn(1);
+assert.equal(last(), 'minus 15 decibels');
+turn(-1); turn(-1);
+assert.equal(last(), 'minus 25 decibels');
+turn(1); turn(1); click();
 assert.equal(last(), 'Key level: minus 15 decibels');
-turn(1); click(); click();
+turn(1); click(); turn(1); turn(1); turn(1); click();
 assert.equal(last(), 'End sound: Off');
+now += 1000;
+tick(); tick();
 assert.equal(configParts(lastWrite('config'))[2], '1,-15,2,-20');
 turn(1); turn(1); click(); /* Done */
 back();
@@ -573,10 +614,11 @@ assert.ok(lastWrite('dir_update'), 'after a day it checks for changes');
 startAt({ callsign: 'N0CALL', favorites: '506318 | Overflow\n55553\n506316 | n2dyi' });
 assert.equal(spoken[0], 'Movestar. node 5 0 6 3 1 8, N2DYI, Overflow');
 screen.length = 0;
-goto(1); click();
-assert.equal(last(), 'Node: 5 5 5 5 3, Parrot+');
+goto(1); click(); turn(1);
+assert.equal(last(), '5 5 5 5 3, Parrot+');
+turn(1);
+assert.equal(last(), '5 0 6 3 1 6, N2DYI', 'a name equal to the call is not repeated');
 click();
-assert.equal(last(), 'Node: 5 0 6 3 1 6, N2DYI', 'a name equal to the call is not repeated');
 
 /* quick connect from the track button, then a number on the keypad */
 cc(TRACK1);
@@ -708,8 +750,9 @@ assert.equal(configNow().favorites, '# my nodes\n55553 | Parrot\n2000');
 /* call signs reach the speech engine whole and in capitals; numbers do not */
 startAt({ callsign: 'n0call', favorites: '506316 | n2dyi portable\n55553 | 70cm 9a1aa/p' });
 assert.equal(spoken[0], 'Movestar. node 5 0 6 3 1 6, N2DYI, N2DYI portable');
-goto(1); click();
-assert.equal(last(), 'Node: 5 5 5 5 3, Parrot+, 70cm 9A1AA/P');
+goto(1); click(); turn(1);
+assert.equal(last(), '5 5 5 5 3, Parrot+, 70cm 9A1AA/P');
+click();
 goto(12); click();
 assert.match(last(), /Call sign: N0CALL$/);
 click();
@@ -1676,7 +1719,13 @@ assert.equal(last(), 'Options');
 click();
 assert.equal(last(), 'Options. Transmit time limit: 180 seconds');
 click();
+assert.equal(last(), 'Adjusting Transmit time limit, 180 seconds. Turn, then click');
+for (let k = 0; k < 6; k++) turn(-1);
+assert.equal(last(), '30 seconds');
+click();
 assert.equal(last(), 'Transmit time limit: 30 seconds');
+now += 1000;
+tick(); tick();
 assert.equal(limitSent(), '30');
 turn(1);
 assert.equal(last(), 'Reconnect a lost connection: Off');

@@ -368,13 +368,13 @@ function saveSettings() {
     }
 }
 
-function nextNode() {
+/* What the home screen's Node can be set to: the favorites, then the current
+ * node if it is not one of them. */
+function nodeChoices() {
     refreshBook();
     const nodes = favorites.map((f) => f.node);
     if (settings.node && nodes.indexOf(settings.node) < 0) nodes.push(settings.node);
-    if (!nodes.length) return;
-    settings.node = nodes[(nodes.indexOf(settings.node) + 1) % nodes.length];
-    saveSettings();
+    return nodes;
 }
 
 /* ---- status --------------------------------------------------------------- */

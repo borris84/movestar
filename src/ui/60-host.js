@@ -198,6 +198,9 @@ function turnWheel(step) {
     if (frame().editing && item.param) {
         stepParam(item.param, step);
         sayNav(paramText(item.param, true));
+    } else if (frame().editing && item.step) {
+        item.step(step);
+        sayNav(item.spoken());
     } else if (shiftHeld && item.move) {
         item.move(step);
     } else {
