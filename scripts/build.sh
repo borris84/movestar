@@ -20,14 +20,35 @@ OUT=dist/movestar
 rm -rf "$OUT" dist/movestar-module.tar.gz
 mkdir -p "$OUT/certs"
 
-echo "Compiling dsp.so..."
-"${CROSS_PREFIX}gcc" -std=gnu11 -O3 -g -Wall -Wextra -Werror -shared -fPIC \
-  -Wl,--no-undefined \
-  src/dsp/plugin.c src/dsp/engine.c src/dsp/dialer.c src/dsp/ptt.c src/dsp/iax2.c \
-  src/dsp/md5.c src/dsp/ulaw.c src/dsp/jitter.c src/dsp/limiter.c src/dsp/resample.c \
-  src/dsp/appauth.c src/dsp/childproc.c src/dsp/json.c src/dsp/resolve.c \
-  -Isrc/dsp -o "$OUT/dsp.so" -lpthread -lm -lresolv
+OPUS="$("$SCRIPT_DIR/deps.sh" "${CROSS_PREFIX%-}")"
+OBJ=build/obj-arm64
+rm -rf "$OBJ" && mkdir -p "$OBJ"
 
+echo "Compiling third-party codecs..."
+for f in third_party/gsm/src/*.c; do
+  "${CROSS_PREFIX}gcc" -O3 -fPIC -w -DSASR -DNeedFunctionPrototypes=1 -Ithird_party/gsm/inc \
+    -c "$f" -o "$OBJ/gsm_$(basename "$f" .c).o"
+done
+for f in third_party/g722/*.c; do
+  "${CROSS_PREFIX}gcc" -O3 -fPIC -w -Ithird_party/g722 -c "$f" -o "$OBJ/$(basename "$f" .c).o"
+done
+
+echo "Compiling dsp.so..."
+# Only the plugin entry point is exported, so that the codec libraries cannot
+# collide with symbols in the host process.
+printf '{ global: move_plugin_init_v2; local: *; };\n' > "$OBJ/exports.map"
+"${CROSS_PREFIX}gcc" -std=gnu11 -O3 -g -Wall -Wextra -Werror -shared -fPIC \
+  -Wl,--no-undefined -Wl,--version-script="$OBJ/exports.map" -Wl,-Bsymbolic \
+  src/dsp/plugin.c src/dsp/engine.c src/dsp/dialer.c src/dsp/ptt.c src/dsp/cue.c \
+  src/dsp/iax2.c src/dsp/md5.c src/dsp/ulaw.c src/dsp/jitter.c src/dsp/limiter.c \
+  src/dsp/resample.c src/dsp/codec.c src/dsp/adpcm.c src/dsp/choice.c \
+  src/dsp/appauth.c src/dsp/childproc.c src/dsp/json.c src/dsp/resolve.c \
+  "$OBJ"/*.o "$OPUS/lib/libopus.a" \
+  -Isrc/dsp -isystem third_party/g722 -isystem third_party/gsm/inc \
+  -isystem "$OPUS/include/opus" -o "$OUT/dsp.so" -lpthread -lm -lresolv
+
+mkdir -p "$OUT/licenses"
+cp THIRD_PARTY_LICENSES.md third_party/gsm/COPYRIGHT "$OUT/licenses/"
 cp src/module.json src/settings-schema.json src/help.json src/ui.js "$OUT/"
 # Root certificates for verifying api.allstarlink.org.
 cp /etc/ssl/certs/ca-certificates.crt "$OUT/certs/cacert.pem"

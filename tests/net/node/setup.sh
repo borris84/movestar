@@ -41,10 +41,17 @@ requirecalltoken = no
 allow = ulaw
 allow = adpcm
 allow = gsm
+allow = g722
+allow = slin16
 IAX
 
 sed -i 's/^require = res_rpt_http_registrations.so/noload = res_rpt_http_registrations.so/; s/^load\( *\)= chan_simpleusb.so/noload = chan_simpleusb.so/; s/^load\( *\)= chan_usbradio.so/noload = chan_usbradio.so/' modules.conf
 printf '\n[modules](+)\nload = app_mixmonitor.so\n' >> modules.conf
+# a node offering wideband codecs needs these, which the stock list leaves out
+sed -i -E 's/^(no)?load([[:space:]]*)=([[:space:]]*)(codec_g722|codec_resample)\.so/load\2=\3\4.so/' modules.conf
+for m in codec_g722 codec_resample; do
+  grep -q -E "^load[[:space:]]*=[[:space:]]*$m\.so" modules.conf || printf 'load = %s.so\n' $m >> modules.conf
+done
 sed -i 's/^\(statpost_url\)/;\1/' rpt.conf
 
 # no radio hardware: node 1999 becomes a hub

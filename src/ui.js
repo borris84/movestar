@@ -8,7 +8,7 @@
  * sets globalThis.overtakeParked while it does (drawing calls are no-ops then).
  */
 
-import { MoveBack, MoveMainButton, MoveMainKnob, MovePlay, MoveDelete, MovePad1,
+import { MoveBack, MoveMainButton, MoveMainKnob, MovePlay, MoveDelete, MoveShift, MovePad1,
     Black, DarkGrey, Red, Green, WhiteLedOff, WhiteLedDim, WhiteLedBright }
     from '/data/UserData/schwung/shared/constants.mjs';
 import { decodeDelta, setLED, setButtonLED }
@@ -34,13 +34,31 @@ const WHY_STALLED = 3, WHY_TIMEOUT = 4;
 
 const PLAY_MODES = ['Latching', 'Momentary', 'Off'];
 const PAD_MODES = ['Momentary', 'Latching', 'Off'];
+const KEY_SOUNDS = ['Blip', 'Click', 'Off'];
+const END_SOUNDS = ['Beep', 'Chirp', 'Off'];
+const LEVELS = [-30, -25, -20, -15, -10]; /* dB */
 
+/* In default priority order. "spoken" avoids the speech engine mangling names. */
+const CODECS = {
+    slin16: { label: 'SLIN16', spoken: 'S lin 16' },
+    g722: { label: 'G.722', spoken: 'G 7 22' },
+    opus: { label: 'Opus', spoken: 'Opus' },
+    ulaw: { label: 'mu-law', spoken: 'mu law' },
+    adpcm: { label: 'ADPCM', spoken: 'A D P C M' },
+    gsm: { label: 'GSM', spoken: 'G S M' }
+};
+const DEFAULT_ORDER = Object.keys(CODECS);
+
+let view = 'home';
 let selected = 0;
+let homeSelected = 0;
+let shiftHeld = false;
 let status = {};
-let settings = { node: '', play: 0, pad: 0, duck: 1 };
+let settings = {};
 let favorites = [];
 let needsRedraw = true;
-let duckPending = false;
+/* Settings the DSP needs, by revision; resent until it reports the same one. */
+let configRevision = 1;
 
 /* What the user is doing with the PTT controls. */
 let latched = { play: false, pad: false };
@@ -231,13 +249,44 @@ function loadSettings() {
     const stored = readJson(SETTINGS_PATH);
     const whole = (v, max, fallback) =>
         Number.isInteger(v) && v >= 0 && v <= max ? v : fallback;
+    /* every codec exactly once, in the saved order, new ones at the end */
+    const order = (Array.isArray(stored.codecs) ? stored.codecs : [])
+        .filter((c, i, all) => DEFAULT_ORDER.indexOf(c) >= 0 && all.indexOf(c) === i);
+    DEFAULT_ORDER.forEach((c) => { if (order.indexOf(c) < 0) order.push(c); });
+    let off = (Array.isArray(stored.off) ? stored.off : [])
+        .filter((c) => DEFAULT_ORDER.indexOf(c) >= 0);
+    if (order.every((c) => off.indexOf(c) >= 0)) off = [];
     settings = {
         node: /^[1-9]\d{3,6}$/.test(stored.node) ? stored.node : '',
         play: whole(stored.play, 2, 0),
         pad: whole(stored.pad, 2, 0),
-        duck: whole(stored.duck, 1, 1)
+        duck: whole(stored.duck, 1, 1),
+        codecs: order,
+        off: off,
+        keySound: whole(stored.keySound, 2, 0),
+        keyLevel: whole(stored.keyLevel, LEVELS.length - 1, 2),
+        endSound: whole(stored.endSound, 2, 0),
+        endLevel: whole(stored.endLevel, LEVELS.length - 1, 2)
     };
     if (!settings.node && favorites.length) settings.node = favorites[0].node;
+}
+
+function enabled(codec) {
+    return settings.off.indexOf(codec) < 0;
+}
+
+function configString() {
+    return [configRevision, settings.duck,
+        [settings.keySound, LEVELS[settings.keyLevel], settings.endSound,
+            LEVELS[settings.endLevel]].join(','),
+        settings.codecs.filter(enabled).join(',')].join('|');
+}
+
+/* The user changed something the DSP uses. */
+function reconfigure() {
+    configRevision++;
+    send('config', configString());
+    saveSettings();
 }
 
 function saveSettings() {
@@ -257,6 +306,11 @@ function nextNode() {
 }
 
 /* ---- status --------------------------------------------------------------- */
+
+function codecName(key, spoken) {
+    const c = CODECS[key];
+    return c ? (spoken ? c.spoken : c.label) : '';
+}
 
 function statusText() {
     if (num('tx') === TX_ON) {
@@ -280,12 +334,10 @@ function pollStatus() {
     status = next;
     needsRedraw = true;
 
-    if (duckPending) {
-        if (num('duck') === settings.duck) duckPending = false;
-        else send('duck', settings.duck);
-    }
+    /* the DSP may still be loading, or a write may have been lost */
+    if (num('cfg') !== configRevision) send('config', configString());
     if (!seen) {
-        seen = { ev: num('ev'), ready: num('ready'), rel: num('rel') };
+        seen = { ev: num('ev'), ready: num('ready'), rel: num('rel'), link: num('link') };
         return;
     }
     if (num('rel') !== seen.rel) {
@@ -300,24 +352,71 @@ function pollStatus() {
         if (num('link') === LINK_IDLE) {
             releaseAll();
             say(status.msg || 'Disconnected');
-        } else if (num('link') === LINK_PREPARING) {
+        } else if (num('link') === LINK_PREPARING &&
+            (seen.link === LINK_IDLE || status.node !== seen.node)) {
+            /* not again when the node refuses a codec and the next is tried */
             say('Connecting to ' + speakNode(status.node));
         }
+        seen.node = status.node;
     }
+    seen.link = num('link');
     if (num('ready') !== seen.ready) {
         seen.ready = num('ready');
-        if (seen.ready) say('Connected to ' + speakNode(status.node));
+        if (seen.ready) {
+            say('Connected to ' + speakNode(status.node) + ', ' +
+                codecName(status.codec, true));
+        }
     }
 }
 
 /* ---- screen, speech and LEDs ---------------------------------------------- */
 
-const ITEMS = [
+/* A menu item whose click steps through a list of choices. */
+function cycle(label, key, names, spokenNames) {
+    return {
+        label: () => label,
+        value: () => names[settings[key]],
+        spoken: () => (spokenNames || names)[settings[key]],
+        click: () => {
+            settings[key] = (settings[key] + 1) % names.length;
+            reconfigure();
+        }
+    };
+}
+
+function submenu(label, name, intro) {
+    return {
+        label: () => label,
+        value: () => '>',
+        spoken: () => '',
+        click: () => {
+            homeSelected = selected;
+            view = name;
+            selected = 0;
+            sayNav(intro + ' ' + describe(items()[0]));
+        },
+        silent: true
+    };
+}
+
+function done() {
+    return { label: () => 'Done', value: () => '', click: () => goHome(), silent: true };
+}
+
+function goHome() {
+    view = 'home';
+    selected = homeSelected;
+    needsRedraw = true;
+    sayNav(describe(items()[selected]));
+}
+
+const HOME = [
     {
         label: () => 'Status',
         value: () => statusText(),
-        spoken: () => statusText() + (num('link') === LINK_IDLE || !status.node
-            ? '' : ', ' + speakNode(status.node)),
+        spoken: () => statusText() +
+            (num('ready') ? ', ' + codecName(status.codec, true) : '') +
+            (num('link') === LINK_IDLE || !status.node ? '' : ', ' + speakNode(status.node)),
         click: () => {}
     },
     {
@@ -352,6 +451,9 @@ const ITEMS = [
             saveSettings();
         }
     },
+    submenu('Codecs', 'codecs',
+        'Codecs. Click turns one on or off. Hold Shift and turn to change priority.'),
+    submenu('Sounds', 'sounds', 'Sounds.'),
     {
         label: () => 'Bkgd duck',
         spokenLabel: 'Background duck',
@@ -359,9 +461,7 @@ const ITEMS = [
         spoken: () => settings.duck ? 'minus 12 decibels' : '0 decibels',
         click: () => {
             settings.duck = settings.duck ? 0 : 1;
-            duckPending = true;
-            send('duck', settings.duck);
-            saveSettings();
+            reconfigure();
         }
     },
     {
@@ -373,9 +473,80 @@ const ITEMS = [
     }
 ];
 
+const NEXT_TIME = ' Applies at the next connection';
+
+function codecItem(index) {
+    const key = () => settings.codecs[index];
+    return {
+        label: () => (index + 1) + ' ' + codecName(key()),
+        spokenLabel: null,
+        value: () => enabled(key()) ? 'On' : 'Off',
+        spoken: () => (enabled(key()) ? 'On' : 'Off') + ', priority ' + (index + 1) +
+            ' of ' + settings.codecs.length,
+        name: () => codecName(key(), true),
+        movable: true,
+        click: () => {
+            const codec = key();
+            if (!enabled(codec)) {
+                settings.off.splice(settings.off.indexOf(codec), 1);
+            } else if (settings.codecs.filter(enabled).length > 1) {
+                settings.off.push(codec);
+            } else {
+                sayNav('At least one codec must stay on');
+                return;
+            }
+            reconfigure();
+            sayNav(codecName(codec, true) + ' ' + (enabled(codec) ? 'On' : 'Off') +
+                (num('link') === LINK_IDLE ? '' : '.' + NEXT_TIME));
+        },
+        silent: true
+    };
+}
+
+const CODEC_VIEW = DEFAULT_ORDER.map((c, i) => codecItem(i)).concat([
+    {
+        label: () => 'Default order',
+        value: () => '',
+        click: () => {
+            settings.codecs = DEFAULT_ORDER.slice();
+            settings.off = [];
+            reconfigure();
+            sayNav('Default order, all codecs on');
+        },
+        silent: true
+    },
+    done()
+]);
+
+function moveCodec(step) {
+    const to = selected + step;
+    if (to < 0 || to >= settings.codecs.length) return;
+    const c = settings.codecs;
+    const moved = c[selected];
+    c[selected] = c[to];
+    c[to] = moved;
+    selected = to;
+    reconfigure();
+    sayNav(codecName(moved, true) + ', priority ' + (to + 1));
+}
+
+const SOUND_VIEW = [
+    cycle('Key sound', 'keySound', KEY_SOUNDS),
+    cycle('Key level', 'keyLevel', LEVELS.map((v) => v + ' dB'),
+        LEVELS.map((v) => 'minus ' + (-v) + ' decibels')),
+    cycle('End sound', 'endSound', END_SOUNDS),
+    cycle('End level', 'endLevel', LEVELS.map((v) => v + ' dB'),
+        LEVELS.map((v) => 'minus ' + (-v) + ' decibels')),
+    done()
+];
+
+function items() {
+    return view === 'codecs' ? CODEC_VIEW : view === 'sounds' ? SOUND_VIEW : HOME;
+}
+
 function describe(item) {
     const value = (item.spoken || item.value)();
-    const label = item.spokenLabel || item.label();
+    const label = item.name ? item.name() : item.spokenLabel || item.label();
     return value ? label + ': ' + value : label;
 }
 
@@ -400,9 +571,11 @@ function updateLeds(force) {
 
 function draw() {
     clear_screen();
-    drawMenuHeader('Movestar', num('tx') !== TX_IDLE ? 'TX' : num('rx') ? 'RX' : '');
+    const title = view === 'codecs' ? 'Codecs' : view === 'sounds' ? 'Sounds' : 'Movestar';
+    drawMenuHeader(title, num('tx') !== TX_IDLE ? 'TX' : num('rx') ? 'RX'
+        : num('ready') ? codecName(status.codec) : '');
     drawMenuList({
-        items: ITEMS,
+        items: items(),
         selectedIndex: selected,
         getLabel: (item) => item.label(),
         getValue: (item) => item.value(),
@@ -410,7 +583,8 @@ function draw() {
         prioritizeSelectedValue: true,
         announce: false
     });
-    drawMenuFooter(['Del: disc', 'Back: bkgd']);
+    drawMenuFooter(view === 'codecs' ? ['Shift+Jog: move', 'Back: done']
+        : view === 'sounds' ? ['Click: change', 'Back: done'] : ['Del: disc', 'Back: bkgd']);
     host_flush_display();
     needsRedraw = false;
 }
@@ -418,7 +592,10 @@ function draw() {
 /* ---- host callbacks ------------------------------------------------------- */
 
 globalThis.init = function () {
+    view = 'home';
     selected = 0;
+    homeSelected = 0;
+    shiftHeld = false;
     status = {};
     seen = null;
     waiting = [];
@@ -428,7 +605,7 @@ globalThis.init = function () {
     nextKeyId = (Date.now() % 0x3ffffff0) + 1;
     lastHostState = '';
     loadSettings();
-    duckPending = true; /* the DSP may still be loading */
+    configRevision = (Date.now() % 1000000000) + 1; /* never what a new DSP reports */
     needsRedraw = true;
     refreshHostState();
     updateLeds(true);
@@ -441,7 +618,8 @@ globalThis.onResume = function () {
     lastHostState = '';
     needsRedraw = true;
     updateLeds(true);
-    sayNav('Movestar resumed. ' + describe(ITEMS[0]));
+    shiftHeld = false;
+    sayNav('Movestar resumed. ' + describe(HOME[0]));
 };
 
 globalThis.tick = function () {
@@ -481,7 +659,9 @@ globalThis.onMidiMessageInternal = function (data) {
     const cc = data[1];
     const value = data[2];
 
-    if (cc === MovePlay) {
+    if (cc === MoveShift) {
+        shiftHeld = value > 0;
+    } else if (cc === MovePlay) {
         if (value > 0) pttPress('play');
         else pttRelease('play');
     } else if (cc === MoveDelete) {
@@ -489,19 +669,27 @@ globalThis.onMidiMessageInternal = function (data) {
     } else if (cc === MoveMainKnob) {
         const delta = decodeDelta(value);
         if (!delta) return;
-        const next = Math.max(0, Math.min(ITEMS.length - 1, selected + (delta > 0 ? 1 : -1)));
+        const step = delta > 0 ? 1 : -1;
+        if (shiftHeld && items()[selected].movable) {
+            moveCodec(step);
+            needsRedraw = true;
+            return;
+        }
+        const next = Math.max(0, Math.min(items().length - 1, selected + step));
         if (next !== selected) {
             selected = next;
-            sayNav(describe(ITEMS[selected]));
+            sayNav(describe(items()[selected]));
             needsRedraw = true;
         }
     } else if (cc === MoveMainButton && value > 0) {
-        const item = ITEMS[selected];
+        const item = items()[selected];
         item.click();
         if (!item.silent) sayNav(describe(item));
         needsRedraw = true;
     } else if (cc === MoveBack && value > 0) {
-        park(); /* Shift+Back is taken by the host: full exit. */
+        /* Shift+Back is taken by the host: full exit. */
+        if (view !== 'home') goHome();
+        else park();
     }
 };
 

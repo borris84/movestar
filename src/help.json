@@ -49,6 +49,36 @@
       ]
     },
     {
+      "title": "Codecs",
+      "lines": [
+        "Movestar asks the",
+        "node for one codec",
+        "at a time, starting",
+        "at the top of your",
+        "list.",
+        "",
+        "Click: on or off.",
+        "Shift+Jog: move up",
+        "or down.",
+        "",
+        "Changes apply at the",
+        "next connection."
+      ]
+    },
+    {
+      "title": "Sounds",
+      "lines": [
+        "The key sound plays",
+        "when you start and",
+        "stop talking. It is",
+        "never transmitted.",
+        "",
+        "The end sound plays",
+        "when the node stops",
+        "talking."
+      ]
+    },
+    {
       "title": "Background",
       "lines": [
         "Back keeps you",

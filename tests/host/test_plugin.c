@@ -87,6 +87,19 @@ int main(void) {
     usleep(30000);
     CHECK(strcmp(field("link"), "0") == 0 && strcmp(field("ev"), "0") == 0);
 
+    /* settings arrive in one write and are acknowledged by revision */
+    CHECK(strcmp(field("cfg"), "0") == 0 && strcmp(field("codec"), "") == 0);
+    set("config", "7|0|1,-15,2,-25|g722,ulaw");
+    CHECK(strcmp(field("cfg"), "7") == 0);
+    const char *bad[] = {"", "8", "8|1|0,-20,0,-20|", "8|1|0,-20,0,-20|nope", "8|1|0|ulaw",
+                         "x|1|0,-20,0,-20|ulaw"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        set("config", bad[i]);
+        CHECK(strcmp(field("cfg"), "7") == 0);
+    }
+    set("config", "9|1|99,500,-3,0|ulaw"); /* out of range: defaults */
+    CHECK(strcmp(field("cfg"), "9") == 0);
+
     /* a failing login is reported, and nothing keys */
     set("connect", "506316");
     wait_for("msg", "No test node");

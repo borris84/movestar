@@ -22,10 +22,9 @@ enum {
     IE_CAPABILITY = 8, IE_FORMAT = 9, IE_LANGUAGE = 10, IE_VERSION = 11, IE_ADSICPE = 12,
     IE_AUTHMETHODS = 14, IE_CHALLENGE = 15, IE_MD5_RESULT = 16, IE_CAUSE = 22,
     IE_DATETIME = 31, IE_CALLINGPRES = 38, IE_CALLINGTON = 39, IE_CALLINGTNS = 40,
-    IE_CALLTOKEN = 54
+    IE_CALLTOKEN = 54, IE_CAPABILITY2 = 55, IE_FORMAT2 = 56
 };
 
-#define FORMAT_ULAW 4u
 #define AUTH_MD5 2
 #define HEADER 12
 #define FIRST_RETRY_MS 500
@@ -73,6 +72,27 @@ static void ie_u32(ies_t *s, int type, uint32_t v) {
     uint8_t b[4];
     put32(b, v);
     ie_raw(s, type, b, 4);
+}
+
+/* A 64-bit codec set: a version byte, then big-endian. */
+static void ie_format64(ies_t *s, int type, uint64_t v) {
+    uint8_t b[9] = {0};
+    put32(b + 1, (uint32_t)(v >> 32));
+    put32(b + 5, (uint32_t)v);
+    ie_raw(s, type, b, sizeof(b));
+}
+
+/* The subclass byte of a voice frame holds the codec bit, as its number when it
+ * is too big to hold directly. */
+static uint8_t subclass_for(uint64_t format) {
+    if (format < 128) return (uint8_t)format;
+    int bit = 0;
+    while (!(format & 1)) format >>= 1, bit++;
+    return (uint8_t)(0x80 | bit);
+}
+
+static uint64_t format_from_subclass(int sub) {
+    return (sub & 0x80) ? 1ull << (sub & 0x3F) : (uint64_t)sub;
 }
 
 /* Find an information element; returns its value and sets *n, or NULL. */
@@ -199,8 +219,10 @@ static void send_new(mv_iax_t *c, uint64_t now) {
     ie_str(&s, IE_CALLING_NAME, c->calling_name);
     ie_str(&s, IE_LANGUAGE, "en");
     ie_str(&s, IE_USERNAME, c->username);
-    ie_u32(&s, IE_FORMAT, FORMAT_ULAW);
-    ie_u32(&s, IE_CAPABILITY, FORMAT_ULAW);
+    ie_u32(&s, IE_FORMAT, (uint32_t)c->format);
+    ie_format64(&s, IE_FORMAT2, c->format);
+    ie_u32(&s, IE_CAPABILITY, (uint32_t)c->format);
+    ie_format64(&s, IE_CAPABILITY2, c->format);
     ie_u16(&s, IE_ADSICPE, 2);
     ie_u32(&s, IE_DATETIME, dt);
     ie_raw(&s, IE_CALLTOKEN, c->calltoken, c->calltoken_len);
@@ -220,7 +242,8 @@ static int fits(char *out, size_t cap, const char *in) {
 int mv_iax_dial(mv_iax_t *c, const mv_iax_dial_t *d, uint64_t now) {
     mv_iax_callbacks_t cb = c->cb;
     mv_iax_init(c, &cb);
-    if (!d->source_call || d->source_call > 0x7FFF || !d->token ||
+    if (!d->source_call || d->source_call > 0x7FFF || !d->token || !d->format ||
+        (d->format & (d->format - 1)) || /* exactly one codec */
         !fits(c->node, sizeof(c->node), d->node) ||
         !fits(c->callsign, sizeof(c->callsign), d->callsign) ||
         !fits(c->username, sizeof(c->username), d->username) ||
@@ -229,6 +252,7 @@ int mv_iax_dial(mv_iax_t *c, const mv_iax_dial_t *d, uint64_t now) {
             (int)sizeof(c->calling_name))
         return 0;
     c->scall = d->source_call;
+    c->format = d->format;
     c->start_ms = c->last_rx_ms = now;
     c->state = MV_IAX_CALLING;
     send_new(c, now);
@@ -296,11 +320,15 @@ static void on_iax(mv_iax_t *c, int sub, uint32_t ts, const uint8_t *ies, size_t
     }
     case IAX_ACCEPT: {
         send_bare(c, ts, IAX_ACK);
-        v = ie_find(ies, len, IE_FORMAT, &n);
         if (c->state == MV_IAX_CALLING) {
             c->state = MV_IAX_ACCEPTED;
             c->next_ping_ms = now + MV_IAX_PING_MS;
-            c->rx_format_ok = !v || (n == 4 && be32(v) == FORMAT_ULAW);
+            uint64_t chosen = c->format;
+            if ((v = ie_find(ies, len, IE_FORMAT2, &n)) && n == 9)
+                chosen = ((uint64_t)be32(v + 1) << 32) | be32(v + 5);
+            else if ((v = ie_find(ies, len, IE_FORMAT, &n)) && n == 4)
+                chosen = be32(v);
+            c->rx_format_ok = chosen == c->format;
             if (!c->rx_format_ok) {
                 mv_iax_hangup(c, now);
                 c->failed = 1;
@@ -311,6 +339,7 @@ static void on_iax(mv_iax_t *c, int sub, uint32_t ts, const uint8_t *ies, size_t
     }
     case IAX_REJECT:
         send_bare(c, ts, IAX_ACK);
+        if (strstr(cause, "negotiate codec")) c->codec_refused = 1;
         snprintf(why, sizeof(why), "Rejected%s%s", cause[0] ? ": " : "", cause);
         finish(c, 1, why);
         return;
@@ -420,8 +449,7 @@ static void on_full(mv_iax_t *c, const uint8_t *p, size_t len, uint64_t now) {
     if (type == FT_CONTROL) {
         on_control(c, sub, now);
     } else if (type == FT_VOICE) {
-        uint32_t format = (sub & 0x80) ? 1u << (sub & 0x1F) : (uint32_t)sub;
-        c->rx_format_ok = format == FORMAT_ULAW;
+        c->rx_format_ok = format_from_subclass(sub) == c->format;
         c->rx_ts = ts;
         if (c->rx_format_ok && blen && c->state >= MV_IAX_ACCEPTED)
             c->cb.voice(c->cb.ctx, ts, body, blen);
@@ -507,8 +535,8 @@ void mv_iax_key(mv_iax_t *c, uint64_t now) {
     send_full(c, next_media_ts(c, now), FT_CONTROL, CTL_KEY, NULL, 0, now);
 }
 
-void mv_iax_voice(mv_iax_t *c, const uint8_t ulaw[MV_IAX_VOICE_BYTES], uint64_t now) {
-    if (!mv_iax_ready(c, now)) return;
+void mv_iax_voice(mv_iax_t *c, const uint8_t *data, size_t len, uint64_t now) {
+    if (!mv_iax_ready(c, now) || !len || len > MV_IAX_MAX_PAYLOAD) return;
     uint32_t clock = elapsed(c, now), ts;
     if (!c->over_active) {
         ts = next_media_ts(c, now);
@@ -521,13 +549,13 @@ void mv_iax_voice(mv_iax_t *c, const uint8_t ulaw[MV_IAX_VOICE_BYTES], uint64_t 
     if (!c->over_active || (ts >> 16) != c->full_voice_high) {
         c->over_active = 1;
         c->full_voice_high = ts >> 16;
-        send_full(c, ts, FT_VOICE, FORMAT_ULAW, ulaw, MV_IAX_VOICE_BYTES, now);
+        send_full(c, ts, FT_VOICE, subclass_for(c->format), data, len, now);
     } else {
-        uint8_t f[4 + MV_IAX_VOICE_BYTES];
+        uint8_t f[4 + MV_IAX_MAX_PAYLOAD];
         put16(f, c->scall);
         put16(f + 2, (uint16_t)ts);
-        memcpy(f + 4, ulaw, MV_IAX_VOICE_BYTES);
-        transmit(c, f, sizeof(f));
+        memcpy(f + 4, data, len);
+        transmit(c, f, 4 + len);
     }
 }
 

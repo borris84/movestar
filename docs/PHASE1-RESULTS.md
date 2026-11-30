@@ -68,8 +68,7 @@ while loaded.
 - [ ] Level and quality as heard remotely: no detail yet.
 - [x] Background: audio from the node received (reported; log: parked
       22:06:08-22:06:45 while connected, then resumed).
-- [ ] Latched, then Back: released. Not reported, and the log does not record
-      transmit start and stop.
+- [x] Transmitting, then Back: released (Phase 2 live test, from the log).
 - [x] Shift+Back while connected: call ended cleanly 234 ms later (log, reported).
 - [ ] Wrong password: clean refusal.
 - [ ] A long session in the background with Move playing.

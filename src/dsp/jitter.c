@@ -1,28 +1,25 @@
 #include "jitter.h"
 
-#include "ulaw.h"
-
 #include <string.h>
 
 #define TOLERANCE_MS 10
 #define RESYNC_MS 3000
 #define GAP_JUMP_MS 200
+#define STEP_MS 20
+#define SHRINK_AFTER 25 /* arrivals: half a second */
 
 void mv_jitter_reset(mv_jitter_t *j) {
-    unsigned late = j->late, concealed = j->concealed, skipped = j->skipped;
+    for (int i = 0; i < MV_JITTER_SLOTS; i++) j->slot[i].used = 0;
+    j->state = MV_JB_IDLE;
+    j->ended = j->empties = 0;
+}
+
+void mv_jitter_init(mv_jitter_t *j) {
     memset(j, 0, sizeof(*j));
-    j->late = late;
-    j->concealed = concealed;
-    j->skipped = skipped;
+    j->target_ms = MV_JITTER_START_MS;
 }
 
-static int count(const mv_jitter_t *j) {
-    int n = 0;
-    for (int i = 0; i < MV_JITTER_SLOTS; i++) n += j->slot[i].used;
-    return n;
-}
-
-/* Index of the earliest buffered frame, or -1. */
+/* Index of the earliest buffered packet, or -1. */
 static int earliest(const mv_jitter_t *j) {
     int best = -1;
     for (int i = 0; i < MV_JITTER_SLOTS; i++)
@@ -32,17 +29,57 @@ static int earliest(const mv_jitter_t *j) {
     return best;
 }
 
-static void put_one(mv_jitter_t *j, uint32_t ts, const uint8_t *data, size_t len, uint64_t now) {
+static int buffered_ms(const mv_jitter_t *j) {
+    int ms = 0;
+    for (int i = 0; i < MV_JITTER_SLOTS; i++)
+        if (j->slot[i].used) ms += j->slot[i].ms;
+    return ms;
+}
+
+static int clamp_target(int ms) {
+    if (ms < MV_JITTER_MIN_MS) return MV_JITTER_MIN_MS;
+    return ms > MV_JITTER_MAX_MS ? MV_JITTER_MAX_MS : ms;
+}
+
+/* The delay needed to cover the recent spread of arrival times. */
+static int wanted_ms(mv_jitter_t *j, uint32_t ts, uint64_t now) {
+    int32_t d = (int32_t)((uint32_t)now - ts);
+    if (j->delays) {
+        int32_t last = j->delay[(j->delay_at + MV_JITTER_WINDOW - 1) % MV_JITTER_WINDOW];
+        if (d - last > RESYNC_MS || last - d > RESYNC_MS) j->delays = j->delay_at = 0;
+    }
+    j->delay[j->delay_at] = d;
+    j->delay_at = (j->delay_at + 1) % MV_JITTER_WINDOW;
+    if (j->delays < MV_JITTER_WINDOW) j->delays++;
+    int32_t low = d, high = d;
+    for (int i = 0; i < j->delays; i++) {
+        if (j->delay[i] < low) low = j->delay[i];
+        if (j->delay[i] > high) high = j->delay[i];
+    }
+    int spread = high - low;
+    return clamp_target((spread + STEP_MS + STEP_MS - 1) / STEP_MS * STEP_MS);
+}
+
+void mv_jitter_put(mv_jitter_t *j, uint32_t ts, const uint8_t *data, size_t len, int ms,
+                   uint64_t now) {
+    if (!len || len > MV_CODEC_MAX_PAYLOAD || ms <= 0 || ms > 120) return;
+    int wanted = wanted_ms(j, ts, now);
+    if (wanted > j->target_ms) j->target_ms = wanted; /* grow at once */
+
     if (j->state == MV_JB_PLAYING) {
         int32_t ahead = (int32_t)(ts - j->next_ts);
         if (ahead > RESYNC_MS || ahead < -RESYNC_MS) {
             mv_jitter_reset(j);
         } else if (ahead < -TOLERANCE_MS) {
             j->late++;
+            j->target_ms = clamp_target(j->target_ms + STEP_MS);
             return;
         }
     }
     if (j->state == MV_JB_IDLE) {
+        /* shrink slowly: at most one step per over, and only on evidence */
+        if (wanted < j->target_ms && j->delays >= SHRINK_AFTER)
+            j->target_ms = clamp_target(j->target_ms - STEP_MS);
         j->state = MV_JB_BUFFERING;
         j->first_ms = now;
         j->empties = 0;
@@ -63,44 +100,38 @@ static void put_one(mv_jitter_t *j, uint32_t ts, const uint8_t *data, size_t len
         j->skipped++;
     }
     j->slot[free_slot].ts = ts;
+    j->slot[free_slot].len = (uint16_t)len;
+    j->slot[free_slot].ms = (uint16_t)ms;
     j->slot[free_slot].used = 1;
-    memset(j->slot[free_slot].data, MV_ULAW_SILENCE, MV_FRAME_SAMPLES);
     memcpy(j->slot[free_slot].data, data, len);
-}
-
-void mv_jitter_put(mv_jitter_t *j, uint32_t ts, const uint8_t *data, size_t len, uint64_t now) {
-    for (size_t at = 0; at < len; at += MV_FRAME_SAMPLES, ts += MV_FRAME_MS) {
-        size_t n = len - at < MV_FRAME_SAMPLES ? len - at : MV_FRAME_SAMPLES;
-        put_one(j, ts, data + at, n, now);
-    }
 }
 
 void mv_jitter_end(mv_jitter_t *j) {
     if (j->state != MV_JB_IDLE) j->ended = 1;
 }
 
-static int silence(mv_jitter_t *j, uint8_t *out) {
-    memset(out, MV_ULAW_SILENCE, MV_FRAME_SAMPLES);
+static mv_jitter_result_t lost(mv_jitter_t *j) {
     j->concealed++;
-    return 1;
+    return MV_JB_LOST;
 }
 
-int mv_jitter_get(mv_jitter_t *j, uint8_t out[MV_FRAME_SAMPLES], uint64_t now) {
-    if (j->state == MV_JB_IDLE) return 0;
+mv_jitter_result_t mv_jitter_get(mv_jitter_t *j, uint8_t *out, size_t *len, uint64_t now) {
+    *len = 0;
+    if (j->state == MV_JB_IDLE) return MV_JB_NONE;
     if (j->state == MV_JB_BUFFERING) {
-        if (count(j) < MV_JITTER_START_FRAMES && !j->ended &&
-            now - j->first_ms < MV_JITTER_START_MS)
-            return 0;
+        if (buffered_ms(j) < j->target_ms && !j->ended &&
+            now - j->first_ms < (uint64_t)j->target_ms + 2 * STEP_MS)
+            return MV_JB_NONE;
         int first = earliest(j);
         if (first < 0) {
             j->state = MV_JB_IDLE;
-            return 0;
+            return MV_JB_NONE;
         }
         j->next_ts = j->slot[first].ts;
         j->state = MV_JB_PLAYING;
     }
-    if (count(j) > MV_JITTER_MAX_FRAMES) {
-        while (count(j) > MV_JITTER_START_FRAMES) {
+    if (buffered_ms(j) > j->target_ms + MV_JITTER_EXCESS_MS) {
+        while (buffered_ms(j) > j->target_ms) {
             j->slot[earliest(j)].used = 0;
             j->skipped++;
         }
@@ -110,14 +141,14 @@ int mv_jitter_get(mv_jitter_t *j, uint8_t out[MV_FRAME_SAMPLES], uint64_t now) {
     for (;;) {
         int i = earliest(j);
         if (i < 0) {
-            /* Nothing left. Wait without advancing, so a late frame still plays
-             * (the delay grows to fit the path). */
+            /* Nothing left. Wait without advancing, so a late packet still
+             * plays (the delay grows to fit the path). */
             if (j->ended || j->empties >= MV_JITTER_MAX_EMPTY) {
                 j->state = MV_JB_IDLE;
-                return 0;
+                return MV_JB_NONE;
             }
             j->empties++;
-            return silence(j, out);
+            return lost(j);
         }
         int32_t ahead = (int32_t)(j->slot[i].ts - j->next_ts);
         if (ahead < -TOLERANCE_MS) {
@@ -127,14 +158,15 @@ int mv_jitter_get(mv_jitter_t *j, uint8_t out[MV_FRAME_SAMPLES], uint64_t now) {
         }
         if (ahead > GAP_JUMP_MS) j->next_ts = j->slot[i].ts, ahead = 0;
         if (ahead <= TOLERANCE_MS) {
-            memcpy(out, j->slot[i].data, MV_FRAME_SAMPLES);
+            *len = j->slot[i].len;
+            memcpy(out, j->slot[i].data, *len);
             j->slot[i].used = 0;
-            j->next_ts = j->slot[i].ts + MV_FRAME_MS;
+            j->next_ts = j->slot[i].ts + j->slot[i].ms;
             j->empties = 0;
-            return 1;
+            return MV_JB_AUDIO;
         }
         /* a hole with later audio behind it: lost */
-        j->next_ts += MV_FRAME_MS;
-        return silence(j, out);
+        j->next_ts += STEP_MS;
+        return lost(j);
     }
 }

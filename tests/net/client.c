@@ -72,6 +72,7 @@ int main(void) {
         sscanf(line, "%31s %199[^\n]", cmd, arg);
         if (strcmp(cmd, "connect") == 0) api->set_param(inst, "connect", arg);
         else if (strcmp(cmd, "disconnect") == 0) api->set_param(inst, "disconnect", "1");
+        else if (strcmp(cmd, "config") == 0) api->set_param(inst, "config", arg);
         else if (strcmp(cmd, "key") == 0) key_id = (unsigned)atoi(arg);
         else if (strcmp(cmd, "parked") == 0) parked = (unsigned)atoi(arg);
         else if (strcmp(cmd, "stall") == 0) stalled = atoi(arg);

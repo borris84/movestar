@@ -119,8 +119,7 @@ int main(void) {
     mv_limiter_reset(&l);
     for (int i = 0; i < 8000; i++) a[i] = 17000.0f * (float)sin(2 * M_PI * 440 * i / 8000.0);
     mv_limiter_process(&l, a, b, 8000);
-    for (int i = MV_LIMITER_LOOKAHEAD; i < 8000; i++)
-        CHECK(fabsf(b[i] - a[i - MV_LIMITER_LOOKAHEAD]) < 0.01f);
+    for (int i = l.lookahead; i < 8000; i++) CHECK(fabsf(b[i] - a[i - l.lookahead]) < 0.01f);
 
     /* a loud tone is held near the ceiling (limited, not crushed), and the level
      * recovers afterwards */
@@ -134,6 +133,22 @@ int main(void) {
     CHECK(loud > ceiling * 0.9 && loud < ceiling * 1.01);
     CHECK(fabs(rms(b + 14000, 2000) * sqrt(2.0) - 1000) < 20);
 
+    /* the same guarantee, with 2 ms of look-ahead, at every codec rate */
+    const int rates[3] = {8000, 16000, 48000};
+    for (int r = 0; r < 3; r++) {
+        mv_limiter_init(&l, ceiling, rates[r]);
+        CHECK(l.lookahead == rates[r] / 500);
+        for (int i = 0; i < 80000; i++) {
+            seed = seed * 1103515245u + 12345u;
+            a[i] = (float)((int)(seed >> 16) - 32768) * ((i / 3000) % 2 ? 40.0f : 0.3f);
+        }
+        mv_limiter_process(&l, a, b, 80000);
+        for (int i = 0; i < 80000; i++) CHECK(fabsf(b[i]) <= ceiling);
+        mv_limiter_reset(&l);
+        for (int i = 0; i < 4000; i++) a[i] = 9000.0f * (float)sin(i * 0.1);
+        mv_limiter_process(&l, a, b, 4000);
+        for (int i = l.lookahead; i < 4000; i++) CHECK(fabsf(b[i] - a[i - l.lookahead]) < 0.01f);
+    }
     puts("ok");
     return 0;
 }

@@ -1,5 +1,6 @@
 /* One outgoing IAX2 call (RFC 5456) to an AllStarLink node, with app login
- * (ASL002) and mu-law audio.
+ * (ASL002). One codec is offered per call: the node chooses by its own list, so
+ * the owner tries codecs in the user's order and moves on if one is refused.
  *
  * No sockets, threads or clocks: the owner feeds in datagrams and the time, and
  * receives datagrams to send through a callback. See
@@ -10,9 +11,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MV_IAX_MAX_FRAME 700
+#define MV_IAX_MAX_PAYLOAD 1280
+#define MV_IAX_MAX_FRAME (MV_IAX_MAX_PAYLOAD + 12)
 #define MV_IAX_WINDOW 64
-#define MV_IAX_VOICE_BYTES 160
 
 /* Answering does not mean the link works: a node that rejects the login also
  * answers, then hangs up about a second later. A working link soon sends its
@@ -35,7 +36,7 @@ typedef enum {
 typedef struct {
     void *ctx;
     void (*send)(void *ctx, const uint8_t *data, size_t len);
-    void (*voice)(void *ctx, uint32_t ts, const uint8_t *ulaw, size_t len);
+    void (*voice)(void *ctx, uint32_t ts, const uint8_t *data, size_t len);
     void (*remote_key)(void *ctx, int keyed);
     void (*text)(void *ctx, const char *text);
 } mv_iax_callbacks_t;
@@ -47,6 +48,7 @@ typedef struct {
     const char *username; /* "allstar-public" */
     const char *secret;   /* "allstar" */
     uint16_t source_call; /* 1..32767, random */
+    uint64_t format;      /* the one codec offered: an AST_FORMAT_* bit */
 } mv_iax_dial_t;
 
 typedef struct {
@@ -65,6 +67,8 @@ typedef struct {
     char reason[96]; /* why the call ended */
     int failed;      /* ended for a reason other than a normal disconnect */
     int confirmed;   /* the node has sent its link list */
+    int codec_refused; /* the node would not take the codec offered */
+    uint64_t format;
 
     uint16_t scall, dcall;
     uint8_t oseq, iseq;
@@ -102,7 +106,7 @@ int mv_iax_ready(const mv_iax_t *c, uint64_t now_ms);
 /* Transmitting: key, then one 20 ms frame at a time without gaps (the node keys
  * on voice), then unkey. */
 void mv_iax_key(mv_iax_t *c, uint64_t now_ms);
-void mv_iax_voice(mv_iax_t *c, const uint8_t ulaw[MV_IAX_VOICE_BYTES], uint64_t now_ms);
+void mv_iax_voice(mv_iax_t *c, const uint8_t *data, size_t len, uint64_t now_ms);
 void mv_iax_unkey(mv_iax_t *c, uint64_t now_ms);
 
 void mv_iax_hangup(mv_iax_t *c, uint64_t now_ms);

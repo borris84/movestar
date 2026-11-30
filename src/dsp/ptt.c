@@ -1,49 +1,17 @@
 #include "ptt.h"
 
-#include <math.h>
 #include <string.h>
-
-#define AMPLITUDE 3277.0f /* -20 dBFS */
-#define RAMP (MV_PTT_RATE * 3 / 1000)
-#define ALERT_ON (MV_PTT_RATE * 100 / 1000)
-#define ALERT_PERIOD (MV_PTT_RATE * 160 / 1000)
-#define ALERT_BEEPS 3
 
 void mv_ptt_init(mv_ptt_t *p) {
     memset(p, 0, sizeof(*p));
     p->timeout_frames = MV_PTT_TIMEOUT_FRAMES;
+    p->level_db = -20;
 }
 
-static void play(mv_ptt_t *p, mv_tone_t t) {
-    p->tone = t;
-    p->tone_pos = 0;
-    p->tone_phase = 0.0f;
-}
-
-static void render_tone(mv_ptt_t *p, int frames, float *out) {
-    for (int i = 0; i < frames; i++) {
-        out[i] = 0.0f;
-        if (p->tone == MV_TONE_NONE) continue;
-        uint32_t at = p->tone_pos, len = MV_PTT_TONE_FRAMES;
-        float hz = p->tone == MV_TONE_KEY ? 1000.0f : 600.0f;
-        if (p->tone == MV_TONE_ALERT) {
-            hz = 400.0f;
-            len = ALERT_ON;
-            at = p->tone_pos % ALERT_PERIOD;
-        }
-        if (at < len) {
-            float env = 1.0f;
-            if (at < RAMP) env = (float)at / RAMP;
-            else if (at > len - RAMP) env = (float)(len - at) / RAMP;
-            out[i] = sinf(p->tone_phase) * AMPLITUDE * env;
-            p->tone_phase += 2.0f * (float)M_PI * hz / MV_PTT_RATE;
-            if (p->tone_phase > 2.0f * (float)M_PI) p->tone_phase -= 2.0f * (float)M_PI;
-        }
-        p->tone_pos++;
-        uint32_t total = p->tone == MV_TONE_ALERT ? ALERT_PERIOD * ALERT_BEEPS
-                                                  : MV_PTT_TONE_FRAMES;
-        if (p->tone_pos >= total) p->tone = MV_TONE_NONE;
-    }
+static mv_cue_kind_t key_cue(const mv_ptt_t *p, int down) {
+    if (p->style == MV_KEY_SILENT) return MV_CUE_NONE;
+    if (p->style == MV_KEY_CLICK) return MV_CUE_CLICK;
+    return down ? MV_CUE_KEY : MV_CUE_UNKEY;
 }
 
 static void force_release(mv_ptt_t *p, mv_release_t why) {
@@ -51,7 +19,7 @@ static void force_release(mv_ptt_t *p, mv_release_t why) {
     p->release_reason = why;
     p->release_seq++;
     p->state = MV_PTT_IDLE;
-    play(p, MV_TONE_ALERT);
+    mv_cue_play(&p->cue, MV_CUE_ALERT, MV_PTT_ALERT_DB);
 }
 
 mv_ptt_out_t mv_ptt_block(mv_ptt_t *p, uint32_t key_id, mv_release_t hold, int frames,
@@ -72,18 +40,19 @@ mv_ptt_out_t mv_ptt_block(mv_ptt_t *p, uint32_t key_id, mv_release_t hold, int f
             p->active_id = key_id;
             p->state = MV_PTT_TONE;
             p->pos = 0;
-            play(p, MV_TONE_KEY);
+            mv_cue_play(&p->cue, key_cue(p, 1), p->level_db);
         }
         break;
     case MV_PTT_TONE:
     case MV_PTT_GUARD:
         if (key_id != p->active_id) { /* let go early: nothing was sent */
             p->state = MV_PTT_IDLE;
-            p->tone = MV_TONE_NONE;
+            mv_cue_stop(&p->cue);
             break;
         }
         p->pos += (uint32_t)frames;
-        if (p->state == MV_PTT_TONE && p->pos > MV_PTT_TONE_FRAMES) {
+        /* transmitting waits for the key-down sound, if any, then the guard */
+        if (p->state == MV_PTT_TONE && p->pos > mv_cue_length(key_cue(p, 1))) {
             p->state = MV_PTT_GUARD;
             p->pos = 0;
         } else if (p->state == MV_PTT_GUARD && p->pos >= MV_PTT_GUARD_FRAMES) {
@@ -95,7 +64,7 @@ mv_ptt_out_t mv_ptt_block(mv_ptt_t *p, uint32_t key_id, mv_release_t hold, int f
         if (key_id != p->active_id) {
             p->state = MV_PTT_IDLE;
             out.end = 1;
-            play(p, MV_TONE_UNKEY);
+            mv_cue_play(&p->cue, key_cue(p, 0), p->level_db);
             break;
         }
         p->tx_frames += (uint32_t)frames;
@@ -108,6 +77,7 @@ mv_ptt_out_t mv_ptt_block(mv_ptt_t *p, uint32_t key_id, mv_release_t hold, int f
         out.capture = 1;
         break;
     }
-    render_tone(p, frames, tone);
+    memset(tone, 0, (size_t)frames * sizeof(float));
+    mv_cue_mix(&p->cue, frames, tone);
     return out;
 }

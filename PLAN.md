@@ -3,8 +3,8 @@
 An AllStarLink client for Ableton Move, built as a Schwung **tool** module that
 keeps running in the background.
 
-Status 2026-11-29: Phase 0 (hardware spikes) is complete; see
-`docs/PHASE0-RESULTS.md`. Nothing connects to a node yet. Everything still marked
+Status 2026-11-29: Phases 0, 1 and 2 are complete, except that Opus has not been
+tried against a node; see `docs/PHASE2-RESULTS.md`. Everything still marked
 **[VERIFY]** needs a hardware or live-network test before code depends on it.
 
 ---
@@ -98,8 +98,8 @@ because they affect the design.
 | CALLING_NUMBER (IE 2) | **target node number** (dialplan `NODENUM=${CALLERID(num)}`) |
 | CALLING_NAME (IE 4) | `TOKEN/CALLSIGN`, callsign uppercase |
 | CALLTOKEN (IE 54) | supported (stanza has `requirecalltoken=no`, other nodes may not) |
-| CAPABILITY / FORMAT | 32-bit IEs 8/9 **plus** 64-bit CAPABILITY2/FORMAT2 (Opus is above bit 31). [VERIFY] bit values: GSM `1<<1`, ulaw `1<<2`, ADPCM `1<<5`, G.722 `1<<12`, SLIN16 `1<<15`, Opus `1<<34` |
-| CODEC_PREFS (IE 45) | Built from the user's enabled list and priority order |
+| CAPABILITY / FORMAT | 32-bit IEs 8/9 **plus** 64-bit CAPABILITY2/FORMAT2 (Opus is above bit 31). Bit values: GSM `1<<1`, ulaw `1<<2`, ADPCM `1<<5`, G.722 `1<<12`, SLIN16 `1<<15` (verified on a node), Opus `1<<34` [VERIFY] |
+| Codec priority | One codec offered per call, in the user's order. A node's default is to pick from its own list, so offering several would ignore the user. On "Unable to negotiate codec" the next is tried with a new token (1.1 s apart); refusals are remembered 24 h. CODEC_PREFS is not sent |
 
 Call lifecycle:
 NEW → (CALLTOKEN) → AUTHREQ/AUTHREP → ACCEPT → ANSWER → **link list (`L`) from
@@ -238,7 +238,9 @@ Move audio_in 44.1k, LEFT channel only (internal mic or line-in), × level-compe
       SLIN16/G.722    : FIR LPF, stopband begins at 8.0 kHz (passband ~7.2k), ÷3 → 16k
       Opus            : stay at 48k (already 20 kHz band-limited by the resampler)
  → BRICK-WALL LIMITER, -5 dBFS ceiling, lookahead ~2 ms, NOT DEFEATABLE
-   (runs at the codec rate, last stage before encode, so no later filter can overshoot it)
+   (runs at the codec rate, last stage before encode, so no later filter can overshoot it;
+   set lower for lossy codecs, whose decoded peaks exceed their input: G.722 and
+   ADPCM -7, Opus and GSM -8. Rare GSM/Opus transients can still pass -5 at the far end)
  → encode → 20 ms frames → IAX2
           └─► sidetone tap (exactly what is sent) → up to 48k → speaker mix
 ```
@@ -494,8 +496,12 @@ copied in. The asl-client-examples are a protocol reference only.
   node's recording, receive audio, keepalive, disconnect, bad token, call token
   and a vanished node.
 - **Live:** 506316 (new dialplan) and 506318 (older dialplan), so both token
-  validation paths are exercised; both for μ-law, SLIN16 and G.722. Opus, ADPCM
-  and GSM need a test node with them enabled in `[allstar-public]`.
+  validation paths are exercised; both for μ-law, SLIN16 and G.722. Opus needs a
+  node with an Opus module. The Docker node covers all codecs but Opus.
+- app_rpt on the test node mixes at 8 kHz whatever codec is negotiated, so
+  wideband codecs end at the node. 506316, which does not run Asterisk, passes
+  the full band (confirmed live). The user plans to move their servers to their
+  fork of ampersand once it has more features.
 - **Tone isolation:** on the built-in speaker, record what the node receives
   for many PTT presses (Parrot echo or the node's own recording). Assert no
   trace of the key-up or unkey tone.
@@ -510,7 +516,7 @@ copied in. The asl-client-examples are a protocol reference only.
 |---|---|---|
 | **0 Spikes (done)** | Tool skeleton with audio_in→audio_out passthrough. Background behavior + suspend detection (§8). Feedback-protection gate doesn't mute us. TLS POST from dsp.so. SRV lookup on device. Measure L/R mic levels (internal mic and line-in) to set the compensation trim. | Mic audible through the module while suspended; token fetched on device |
 | **1 Link (done)** | IAX2 engine + App Auth + μ-law, fixed node, hold-Play PTT, minimal Home screen | Receive from 506316; two-way audio confirmed through 506318 or another node someone can listen on |
-| **2 Audio core** | 48k engine, resamplers, decimators, non-defeatable limiter, jitter buffer, cue tones, all codecs + priority | Filter/limiter tests pass; negotiate each codec on a test node |
+| **2 Audio core (done; Opus untested on a node)** | 48k engine, resamplers, decimators, non-defeatable limiter, jitter buffer, cue tones, all codecs + priority | Filter/limiter tests pass; negotiate each codec on a test node |
 | **3 Navigation** | Quick Connect, favorites (on-device + config.json), node DB + search, recents, step speed-dials, text entry, account entry | Connect to any node without a computer |
 | **4 Views** | Connected Nodes (`L`), Stats, talker display, DTMF page, Undo/Mute/Sample | — |
 | **5 Processing** | Gain/EQ/comp on both paths, RNNoise both, AGC incoming, sidetone + gating, duck-on-speaker | CPU within budget |
@@ -527,6 +533,8 @@ Decided (2026-11-29):
 - ADPCM and GSM added (six codecs total).
 - The full-duplex caveat is accepted.
 - You have a test node that can enable the non-standard codecs.
+- Opus testing waits for support in your ampersand fork. ADPCM and GSM testing
+  is low priority. Most app-login nodes permit only mu-law, some also GSM.
 - PTT: Play and pads have separate mode settings. Defaults: Play latching,
   pads momentary.
 - PTT tones play **before** transmitting starts and **after** it ends, so

@@ -3,6 +3,7 @@
 #endif
 #include "engine.h"
 
+#include "choice.h"
 #include "dialer.h"
 #include "iax2.h"
 #include "jitter.h"
@@ -25,14 +26,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define MOVE_RATE 44100
-#define NODE_RATE 8000
-#define PASS_HZ 3600.0
-#define STOP_HZ 4000.0 /* nothing from here up reaches an 8 kHz codec */
+#define WORK_RATE 48000 /* everything between the Move and the codec */
 #define LIMIT_DBFS (-5.0) /* transmit ceiling; deliberately not a setting */
+
+/* Filter edges, Hz: flat to the first, 80 dB down from the second. The first
+ * pair is also the band limit for Opus. */
+#define FULL_PASS 20000.0
+#define FULL_STOP 22050.0
+#define WIDE_PASS 7200.0 /* 16 kHz codecs: nothing from 8 kHz up */
+#define WIDE_STOP 8000.0
+#define NARROW_PASS 3600.0 /* 8 kHz codecs: nothing from 4 kHz up */
+#define NARROW_STOP 4000.0
+
+#define CHUNK 160       /* codec-rate samples resampled at a time */
+#define DECODE_MAX 5760 /* 120 ms at 48 kHz */
+#define TOKEN_SPACING_MS 1100 /* ASL002 allows one token a second */
 
 #define LOOP_MS 5
 #define RT_PRIORITY 10
@@ -45,7 +58,7 @@
 
 typedef struct {
     int16_t s[MV_BLOCK_MAX];
-    uint16_t n, end;
+    uint16_t n, end, why;
 } mic_block_t;
 
 typedef struct {
@@ -63,6 +76,8 @@ struct mv_engine {
      * (0 = disconnect) in the low half. */
     _Atomic uint64_t command;
     uint32_t command_seq;
+    _Atomic uint32_t codecs; /* the user's list, packed */
+    atomic_int rx_active;
     mv_ring_t mic, speaker;
     mic_block_t mic_store[MIC_BLOCKS];
     int16_t speaker_store[SPEAKER_SAMPLES];
@@ -76,7 +91,11 @@ struct mv_engine {
     pthread_mutex_t job_lock;
     unsigned job_gen, job_taken, result_gen;
     char job_node[16];
-    int result_ready, result_ok;
+    uint32_t job_codecs, job_refused;
+    int job_refused_last;               /* codec the node just refused, or -1 */
+    char accepted_node[16];             /* to forget a stale refusal */
+    int accepted_codec;
+    int result_ready, result_ok, result_codec;
     mv_dial_info_t result;
     uint16_t result_call;
     char result_error[96];
@@ -91,11 +110,16 @@ struct mv_engine {
     mv_status_t status;
     int status_dirty;
     mv_jitter_t jitter;
-    mv_resampler_t *down, *up;
+    mv_codec_t *codecs_ready[MV_CODEC_COUNT];
+    int codec; /* of the current call */
+    uint32_t refused; /* by this node, this attempt */
+    /* mic: 44.1k -> 48k -> codec rate; speaker: codec rate -> 48k -> 44.1k */
+    mv_resampler_t *tx_in, *tx_to16, *tx_to8, *rx_from16, *rx_from8, *rx_out;
     mv_limiter_t limiter;
     float ceiling;
-    float tx_pending[MV_FRAME_SAMPLES];
+    int16_t tx_pending[MV_CODEC_MAX_FRAME];
     int tx_fill, in_over;
+    uint32_t over_frames;
     uint64_t last_voice_ms;
     int playing;
     unsigned long tx_frames, rx_frames;
@@ -157,32 +181,81 @@ static uint16_t random_call_number(void) {
     return v & 0x7FFF ? v & 0x7FFF : 1;
 }
 
+/* Sleep, unless cancelled. */
+static int pause_ms(mv_engine_t *e, uint64_t ms) {
+    for (uint64_t until = now_ms() + ms; now_ms() < until;) {
+        if (atomic_load(&e->cancel)) return 0;
+        struct timespec ts = {0, 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    return 1;
+}
+
 static void *job_main(void *arg) {
     mv_engine_t *e = arg;
     thread_setup("movestar-job", 0);
+    char memory[600], state_dir[560];
+    snprintf(state_dir, sizeof(state_dir), "%s/state", e->module_dir);
+    snprintf(memory, sizeof(memory), "%s/refused-codecs", state_dir);
+    uint64_t last_token_ms = 0;
+
     while (atomic_load(&e->running)) {
         flush_logs(e);
-        char node[16];
+        char node[16], accepted_node[16] = "";
         unsigned gen = 0;
+        uint32_t wanted = 0, refused = 0;
+        int refused_last = -1, accepted_codec = 0;
         pthread_mutex_lock(&e->job_lock);
         if (e->job_gen != e->job_taken) {
             gen = e->job_taken = e->job_gen;
             memcpy(node, e->job_node, sizeof(node));
+            wanted = e->job_codecs;
+            refused = e->job_refused;
+            refused_last = e->job_refused_last;
             atomic_store(&e->cancel, false);
         }
+        if (e->accepted_node[0]) {
+            memcpy(accepted_node, e->accepted_node, sizeof(accepted_node));
+            accepted_codec = e->accepted_codec;
+            e->accepted_node[0] = '\0';
+        }
         pthread_mutex_unlock(&e->job_lock);
+
+        if (accepted_node[0])
+            mv_refusals_clear(memory, accepted_node, (mv_codec_id_t)accepted_codec, time(NULL));
         if (!gen || !atomic_load(&e->running)) {
             struct timespec ts = {0, 20 * 1000000L};
             nanosleep(&ts, NULL);
             continue;
         }
+
         mv_dial_info_t info;
+        memset(&info, 0, sizeof(info));
         char err[96] = "";
-        int ok = mv_dial_prepare(e->module_dir, node, &e->cancel, &info, err, sizeof(err), e->log);
+        int ok = 0;
+        mkdir(state_dir, 0700);
+        if (refused_last >= 0)
+            mv_refusals_add(memory, node, (mv_codec_id_t)refused_last, time(NULL));
+        mv_codec_list_t list = mv_codec_list_unpack(wanted);
+        int codec = mv_choose_codec(&list, refused, mv_refusals_load(memory, node, time(NULL)));
+        if (codec < 0) {
+            snprintf(err, sizeof(err), "Node accepts none of your codecs");
+        } else {
+            uint64_t since = now_ms() - last_token_ms;
+            if (last_token_ms && since < TOKEN_SPACING_MS &&
+                !pause_ms(e, TOKEN_SPACING_MS - since)) {
+                snprintf(err, sizeof(err), "Cancelled");
+            } else {
+                ok = mv_dial_prepare(e->module_dir, node, &e->cancel, &info, err, sizeof(err),
+                                     e->log);
+                last_token_ms = now_ms();
+            }
+        }
         uint16_t call = random_call_number();
         pthread_mutex_lock(&e->job_lock);
         e->result_gen = gen;
         e->result_ok = ok;
+        e->result_codec = codec;
         e->result = info;
         e->result_call = call;
         memcpy(e->result_error, err, sizeof(err));
@@ -218,10 +291,12 @@ static void on_send(void *ctx, const uint8_t *data, size_t len) {
     if (e->sock >= 0) (void)!send(e->sock, data, len, 0);
 }
 
-static void on_voice(void *ctx, uint32_t ts, const uint8_t *ulaw, size_t len) {
+static void on_voice(void *ctx, uint32_t ts, const uint8_t *data, size_t len) {
     mv_engine_t *e = ctx;
     uint64_t now = now_ms();
-    mv_jitter_put(&e->jitter, ts, ulaw, len, now);
+    int ms = mv_codec_duration_ms((mv_codec_id_t)e->codec, data, len);
+    if (!ms) return;
+    mv_jitter_put(&e->jitter, ts, data, len, ms, now);
     e->last_voice_ms = now;
     e->rx_frames++;
     if (!e->status.rx) e->status.rx = 1, e->status_dirty = 1;
@@ -246,13 +321,27 @@ static void close_call(mv_engine_t *e) {
     e->sock = -1;
     atomic_store(&e->ready, 0);
     e->status.ready = 0;
+    e->status.codec = -1;
     e->in_over = 0;
     e->tx_fill = 0;
     end_remote_over(e);
 }
 
-/* The call is over: record why and go idle. */
+static void request_dial(mv_engine_t *e, const char *node, int refused_last);
+
+/* The call is over: record why, then go idle, or try the next codec. */
 static void call_ended(mv_engine_t *e) {
+    if (e->iax.codec_refused && atomic_load(&e->running)) {
+        elog(e, "node %s refused %s", e->status.node,
+             mv_codec_info((mv_codec_id_t)e->codec)->label);
+        int last = e->codec;
+        e->refused |= 1u << last;
+        close_call(e);
+        e->iax.state = MV_IAX_IDLE;
+        set_link(e, MV_LINK_PREPARING, "");
+        request_dial(e, e->status.node, last);
+        return;
+    }
     elog(e, "call ended: %s (failed %d; packets sent %lu, received %lu, resent %lu; "
             "audio frames sent %lu, received %lu; late %u, concealed %u, skipped %u)",
          e->iax.reason, e->iax.failed, e->iax.tx_packets, e->iax.rx_packets,
@@ -286,11 +375,14 @@ static void hang_up_now(mv_engine_t *e) {
     call_ended(e);
 }
 
-static void request_dial(mv_engine_t *e, const char *node) {
+static void request_dial(mv_engine_t *e, const char *node, int refused_last) {
     atomic_store(&e->cancel, true); /* abandon any login in progress */
     pthread_mutex_lock(&e->job_lock);
     e->gen = ++e->job_gen;
     snprintf(e->job_node, sizeof(e->job_node), "%s", node);
+    e->job_codecs = atomic_load(&e->codecs);
+    e->job_refused = e->refused;
+    e->job_refused_last = refused_last;
     e->result_ready = 0;
     pthread_mutex_unlock(&e->job_lock);
 }
@@ -315,7 +407,8 @@ static void handle_command(mv_engine_t *e, uint32_t node) {
     e->status_dirty = 1;
     elog(e, "connect to %s requested", text);
     set_link(e, MV_LINK_PREPARING, "");
-    request_dial(e, text);
+    e->refused = 0;
+    request_dial(e, text, -1);
 }
 
 static void fail_dial(mv_engine_t *e, const char *why) {
@@ -323,7 +416,8 @@ static void fail_dial(mv_engine_t *e, const char *why) {
     set_link(e, MV_LINK_IDLE, why);
 }
 
-static void place_call(mv_engine_t *e, mv_dial_info_t *info, uint16_t source_call) {
+static void place_call(mv_engine_t *e, mv_dial_info_t *info, uint16_t source_call,
+                       int codec) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -340,13 +434,22 @@ static void place_call(mv_engine_t *e, mv_dial_info_t *info, uint16_t source_cal
         return;
     }
     fcntl(e->sock, F_SETFD, FD_CLOEXEC);
-    mv_jitter_reset(&e->jitter);
-    e->jitter.late = e->jitter.concealed = e->jitter.skipped = 0;
-    mv_resampler_reset(e->up);
+    const mv_codec_info_t *ci = mv_codec_info((mv_codec_id_t)codec);
+    e->codec = codec;
+    e->status.codec = codec;
+    mv_codec_reset(e->codecs_ready[codec]);
+    mv_jitter_init(&e->jitter);
+    mv_resampler_reset(e->rx_from16);
+    mv_resampler_reset(e->rx_from8);
+    mv_resampler_reset(e->rx_out);
     e->playing = 0;
     e->tx_frames = e->rx_frames = 0;
+    double limit = 32768.0 * pow(10.0, (LIMIT_DBFS - ci->headroom_db) / 20.0);
+    e->ceiling = codec == MV_CODEC_ULAW ? mv_ulaw_level_at_or_below(limit) : (float)floor(limit);
+    mv_limiter_init(&e->limiter, e->ceiling, ci->rate);
+    elog(e, "calling %s offering %s", e->status.node, ci->label);
     mv_iax_dial_t d = {e->status.node, info->callsign, info->token, MV_IAX_USER, MV_IAX_SECRET,
-                       source_call};
+                       source_call, ci->iax_format};
     set_link(e, MV_LINK_CALLING, "");
     if (!mv_iax_dial(&e->iax, &d, now_ms())) {
         close_call(e);
@@ -359,7 +462,7 @@ static void take_result(mv_engine_t *e) {
     if (e->status.link != MV_LINK_PREPARING) return;
     mv_dial_info_t info;
     char err[96];
-    int have = 0, ok = 0;
+    int have = 0, ok = 0, codec = -1;
     uint16_t call = 0;
     if (pthread_mutex_trylock(&e->job_lock) != 0) return;
     if (e->result_ready && e->result_gen == e->gen) {
@@ -367,57 +470,93 @@ static void take_result(mv_engine_t *e) {
         ok = e->result_ok;
         info = e->result;
         call = e->result_call;
+        codec = e->result_codec;
         memcpy(err, e->result_error, sizeof(err));
         e->result_ready = 0;
         memset(&e->result, 0, sizeof(e->result));
     }
     pthread_mutex_unlock(&e->job_lock);
     if (!have) return;
-    if (ok) place_call(e, &info, call);
+    if (ok && codec >= 0) place_call(e, &info, call, codec);
     else fail_dial(e, err);
     volatile char *wipe = info.token; /* used once */
     for (size_t i = 0; i < sizeof(info.token); i++) wipe[i] = 0;
 }
 
-/* Send whole frames from `n` samples at 8 kHz: limit, encode, transmit. */
+/* The mic chain's last stages: limit at the codec's rate, cut into frames,
+ * encode and send. */
 static void send_audio(mv_engine_t *e, float *x, size_t n, uint64_t now) {
+    const mv_codec_info_t *ci = mv_codec_info((mv_codec_id_t)e->codec);
     mv_limiter_process(&e->limiter, x, x, n);
     for (size_t i = 0; i < n; i++) {
-        e->tx_pending[e->tx_fill++] = x[i];
-        if (e->tx_fill < MV_FRAME_SAMPLES) continue;
-        uint8_t frame[MV_FRAME_SAMPLES];
-        for (int k = 0; k < MV_FRAME_SAMPLES; k++) {
-            float v = e->tx_pending[k];
-            /* last guard: no encoded level above the ceiling */
-            if (v > e->ceiling) v = e->ceiling;
-            if (v < -e->ceiling) v = -e->ceiling;
-            frame[k] = mv_ulaw_encode((int16_t)lrintf(v));
-        }
-        mv_iax_voice(&e->iax, frame, now);
+        float v = x[i];
+        /* last guard: nothing above the ceiling reaches the encoder */
+        if (v > e->ceiling) v = e->ceiling;
+        if (v < -e->ceiling) v = -e->ceiling;
+        e->tx_pending[e->tx_fill++] = (int16_t)lrintf(v);
+        if (e->tx_fill < ci->frame) continue;
+        uint8_t payload[MV_CODEC_MAX_PAYLOAD];
+        size_t len = mv_codec_encode(e->codecs_ready[e->codec], e->tx_pending, payload,
+                                     sizeof(payload));
+        if (len) mv_iax_voice(&e->iax, payload, len, now);
         e->tx_frames++;
+        e->over_frames++;
         e->tx_fill = 0;
     }
 }
 
-static void finish_over(mv_engine_t *e, uint64_t now) {
-    float zero[1024] = {0}, out[256];
-    /* push the filter and limiter tails through, then fill the last frame */
-    size_t tail = mv_resampler_tail(e->down);
-    while (tail) {
-        size_t chunk = tail < MV_BLOCK_MAX ? tail : MV_BLOCK_MAX;
-        size_t got = mv_resampler_process(e->down, zero, chunk, out);
-        send_audio(e, out, got, now);
-        tail -= chunk;
+static mv_resampler_t *decimator(mv_engine_t *e) {
+    int rate = mv_codec_info((mv_codec_id_t)e->codec)->rate;
+    return rate == 16000 ? e->tx_to16 : rate == 8000 ? e->tx_to8 : NULL;
+}
+
+/* `n` (at most MV_BLOCK_MAX * 2) samples at 48 kHz. */
+static void push_work(mv_engine_t *e, float *x, size_t n, uint64_t now) {
+    mv_resampler_t *d = decimator(e);
+    if (!d) {
+        send_audio(e, x, n, now);
+        return;
     }
-    memset(out, 0, sizeof(out));
-    send_audio(e, out, MV_LIMITER_LOOKAHEAD, now);
-    if (e->tx_fill) {
-        size_t pad = (size_t)(MV_FRAME_SAMPLES - e->tx_fill);
-        memset(out, 0, sizeof(out));
-        send_audio(e, out, pad, now);
+    float y[MV_BLOCK_MAX * 2 + 2];
+    size_t got = mv_resampler_process(d, x, n, y);
+    send_audio(e, y, got, now);
+}
+
+/* `n` (at most MV_BLOCK_MAX) mic samples at 44.1 kHz. */
+static void push_mic(mv_engine_t *e, const float *x, size_t n, uint64_t now) {
+    float work[MV_BLOCK_MAX * 2];
+    size_t got = mv_resampler_process(e->tx_in, x, n, work);
+    /* gain, EQ, compression and noise removal will sit here, at 48 kHz */
+    push_work(e, work, got, now);
+}
+
+static void finish_over(mv_engine_t *e, uint64_t now, int why) {
+    float zero[MV_BLOCK_MAX] = {0};
+    /* push the filter and limiter tails through, then fill the last frame */
+    for (size_t tail = mv_resampler_tail(e->tx_in); tail;) {
+        size_t c = tail < MV_BLOCK_MAX ? tail : MV_BLOCK_MAX;
+        push_mic(e, zero, c, now);
+        tail -= c;
+    }
+    mv_resampler_t *d = decimator(e);
+    for (size_t tail = d ? mv_resampler_tail(d) : 0; tail;) {
+        float z[MV_BLOCK_MAX] = {0};
+        size_t c = tail < MV_BLOCK_MAX ? tail : MV_BLOCK_MAX;
+        push_work(e, z, c, now);
+        tail -= c;
+    }
+    float z[MV_BLOCK_MAX] = {0};
+    send_audio(e, z, (size_t)e->limiter.lookahead, now);
+    while (e->tx_fill) {
+        float last[1] = {0};
+        send_audio(e, last, 1, now);
     }
     mv_iax_unkey(&e->iax, now);
     e->in_over = 0;
+    static const char *const WHY[] = {"", ", link lost", ", moved to background",
+                                      ", interface stalled", ", time limit"};
+    elog(e, "transmit ended after %.1f s%s", e->over_frames * 0.02,
+         why >= 0 && why < 5 ? WHY[why] : "");
 }
 
 static void transmit(mv_engine_t *e, uint64_t now) {
@@ -428,54 +567,80 @@ static void transmit(mv_engine_t *e, uint64_t now) {
             continue;
         }
         if (b.end) {
-            if (e->in_over) finish_over(e, now);
+            if (e->in_over) finish_over(e, now, b.why);
             continue;
         }
         if (!e->in_over) {
             e->in_over = 1;
             e->tx_fill = 0;
-            mv_resampler_reset(e->down);
+            e->over_frames = 0;
+            mv_resampler_reset(e->tx_in);
+            mv_resampler_reset(e->tx_to16);
+            mv_resampler_reset(e->tx_to8);
             mv_limiter_reset(&e->limiter);
+            elog(e, "transmit started");
             mv_iax_key(&e->iax, now);
         }
-        float in[MV_BLOCK_MAX], out[MV_BLOCK_MAX];
+        float in[MV_BLOCK_MAX];
         for (int i = 0; i < b.n; i++) in[i] = b.s[i];
-        size_t got = mv_resampler_process(e->down, in, b.n, out);
-        send_audio(e, out, got, now);
+        push_mic(e, in, b.n, now);
+    }
+}
+
+/* `n` (at most CHUNK) received samples at the codec's rate, to the speaker. */
+static void speak_chunk(mv_engine_t *e, const float *x, size_t n) {
+    int rate = mv_codec_info((mv_codec_id_t)e->codec)->rate;
+    float work[CHUNK * 6 + 2];
+    const float *at48 = x;
+    size_t got = n;
+    if (rate != WORK_RATE) {
+        mv_resampler_t *up = rate == 16000 ? e->rx_from16 : e->rx_from8;
+        got = mv_resampler_process(up, x, n, work);
+        at48 = work;
+    }
+    /* AGC, noise removal, EQ and compression will sit here, at 48 kHz */
+    float out[CHUNK * 6 + 2];
+    size_t m = mv_resampler_process(e->rx_out, at48, got, out);
+    int16_t pcm[CHUNK * 6 + 2];
+    for (size_t i = 0; i < m; i++) {
+        float v = out[i] > 32767.0f ? 32767.0f : out[i] < -32768.0f ? -32768.0f : out[i];
+        pcm[i] = (int16_t)lrintf(v);
+    }
+    mv_ring_write(&e->speaker, pcm, (uint32_t)m);
+}
+
+static void speak(mv_engine_t *e, const int16_t *pcm, size_t n) {
+    for (size_t at = 0; at < n; at += CHUNK) {
+        float x[CHUNK];
+        size_t c = n - at < CHUNK ? n - at : CHUNK;
+        for (size_t i = 0; i < c; i++) x[i] = pcm[at + i];
+        speak_chunk(e, x, c);
     }
 }
 
 /* Keep a short run of received audio ready; the audio callback consuming it is
  * what clocks playout. */
-#define PLAY_SAMPLES (MV_FRAME_SAMPLES * MOVE_RATE / NODE_RATE + 2)
-
-static void speak_samples(mv_engine_t *e, const float *in, size_t n) {
-    float out[PLAY_SAMPLES];
-    int16_t pcm[PLAY_SAMPLES];
-    size_t got = mv_resampler_process(e->up, in, n, out);
-    for (size_t i = 0; i < got; i++) {
-        float v = out[i] > 32767.0f ? 32767.0f : out[i] < -32768.0f ? -32768.0f : out[i];
-        pcm[i] = (int16_t)lrintf(v);
-    }
-    mv_ring_write(&e->speaker, pcm, (uint32_t)got);
-}
-
 static void play(mv_engine_t *e, uint64_t now) {
-    uint8_t frame[MV_FRAME_SAMPLES];
-    float in[MV_FRAME_SAMPLES];
+    uint8_t packet[MV_CODEC_MAX_PAYLOAD];
+    int16_t pcm[DECODE_MAX];
     while (mv_ring_count(&e->speaker) < SPEAKER_TARGET) {
-        if (!mv_jitter_get(&e->jitter, frame, now)) {
+        size_t len;
+        mv_jitter_result_t r = mv_jitter_get(&e->jitter, packet, &len, now);
+        if (r == MV_JB_NONE) {
             if (e->playing && e->jitter.state == MV_JB_IDLE) {
-                /* let the end of the over out of the filter */
-                memset(in, 0, sizeof(in));
-                size_t tail = mv_resampler_tail(e->up);
-                speak_samples(e, in, tail < MV_FRAME_SAMPLES ? tail : MV_FRAME_SAMPLES);
+                /* let the end of the over out of the filters */
+                int rate = mv_codec_info((mv_codec_id_t)e->codec)->rate;
+                memset(pcm, 0, sizeof(int16_t) * 1024);
+                speak(e, pcm, (size_t)rate / 50);
                 e->playing = 0;
             }
             return;
         }
-        for (int i = 0; i < MV_FRAME_SAMPLES; i++) in[i] = mv_ulaw_decode(frame[i]);
-        speak_samples(e, in, MV_FRAME_SAMPLES);
+        mv_codec_t *codec = e->codecs_ready[e->codec];
+        size_t n = r == MV_JB_AUDIO ? mv_codec_decode(codec, packet, len, pcm, DECODE_MAX)
+                                    : mv_codec_conceal(codec, pcm, DECODE_MAX);
+        if (!n) continue;
+        speak(e, pcm, n);
         e->playing = 1;
     }
 }
@@ -524,11 +689,24 @@ static void *engine_main(void *arg) {
         if (ready != e->status.ready) {
             e->status.ready = ready;
             e->status_dirty = 1;
-            if (ready) elog(e, "connected to %s", e->status.node);
+            if (ready) {
+                elog(e, "connected to %s using %s", e->status.node,
+                     mv_codec_info((mv_codec_id_t)e->codec)->label);
+                if (pthread_mutex_trylock(&e->job_lock) == 0) {
+                    memcpy(e->accepted_node, e->status.node, sizeof(e->accepted_node));
+                    e->accepted_codec = e->codec;
+                    pthread_mutex_unlock(&e->job_lock);
+                }
+            }
         }
         transmit(e, now);
         if (e->status.rx && now - e->last_voice_ms > RX_SILENCE_MS) end_remote_over(e);
         play(e, now);
+        atomic_store(&e->rx_active, e->playing || e->status.rx);
+        if (e->status.buffer_ms != e->jitter.target_ms) {
+            e->status.buffer_ms = e->jitter.target_ms;
+            e->status_dirty = 1;
+        }
 
         if (e->status_dirty || e->status.tx_frames != e->tx_frames) {
             e->status_dirty = 0;
@@ -554,11 +732,24 @@ mv_engine_t *mv_engine_create(const char *module_dir, void (*log)(const char *ms
     mv_ring_init(&e->logs, e->log_store, sizeof(log_line_t), LOG_LINES);
     mv_iax_callbacks_t cb = {e, on_send, on_voice, on_remote_key, on_text};
     mv_iax_init(&e->iax, &cb);
-    mv_jitter_reset(&e->jitter);
-    e->down = mv_resampler_create(MOVE_RATE, NODE_RATE, PASS_HZ, STOP_HZ);
-    e->up = mv_resampler_create(NODE_RATE, MOVE_RATE, PASS_HZ, STOP_HZ);
-    e->ceiling = mv_ulaw_level_at_or_below(32768.0 * pow(10.0, LIMIT_DBFS / 20.0));
-    mv_limiter_init(&e->limiter, e->ceiling, NODE_RATE);
+    mv_jitter_init(&e->jitter);
+    mv_codec_list_t all = mv_codec_list_default();
+    atomic_store(&e->codecs, mv_codec_list_pack(&all));
+    e->codec = MV_CODEC_ULAW;
+    e->status.codec = -1;
+    publish(e);
+    /* everything the realtime thread will need is allocated here */
+    e->tx_in = mv_resampler_create(MOVE_RATE, WORK_RATE, FULL_PASS, FULL_STOP);
+    e->tx_to16 = mv_resampler_create(WORK_RATE, 16000, WIDE_PASS, WIDE_STOP);
+    e->tx_to8 = mv_resampler_create(WORK_RATE, 8000, NARROW_PASS, NARROW_STOP);
+    e->rx_from16 = mv_resampler_create(16000, WORK_RATE, WIDE_PASS, WIDE_STOP);
+    e->rx_from8 = mv_resampler_create(8000, WORK_RATE, NARROW_PASS, NARROW_STOP);
+    e->rx_out = mv_resampler_create(WORK_RATE, MOVE_RATE, FULL_PASS, FULL_STOP);
+    int have = e->tx_in && e->tx_to16 && e->tx_to8 && e->rx_from16 && e->rx_from8 && e->rx_out;
+    for (int i = 0; i < MV_CODEC_COUNT; i++) {
+        e->codecs_ready[i] = mv_codec_create((mv_codec_id_t)i);
+        have = have && e->codecs_ready[i];
+    }
 
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
@@ -569,7 +760,7 @@ mv_engine_t *mv_engine_create(const char *module_dir, void (*log)(const char *ms
     pthread_mutexattr_destroy(&attr);
 
     atomic_store(&e->running, true);
-    if (e->down && e->up) {
+    if (have) {
         e->jobs_started = pthread_create(&e->jobs, NULL, job_main, e) == 0;
         e->thread_started = pthread_create(&e->thread, NULL, engine_main, e) == 0;
     }
@@ -590,8 +781,13 @@ void mv_engine_destroy(mv_engine_t *e) {
     if (e->jobs_started) pthread_join(e->jobs, NULL);
     flush_logs(e);
     if (e->sock >= 0) close(e->sock);
-    mv_resampler_destroy(e->down);
-    mv_resampler_destroy(e->up);
+    mv_resampler_destroy(e->tx_in);
+    mv_resampler_destroy(e->tx_to16);
+    mv_resampler_destroy(e->tx_to8);
+    mv_resampler_destroy(e->rx_from16);
+    mv_resampler_destroy(e->rx_from8);
+    mv_resampler_destroy(e->rx_out);
+    for (int i = 0; i < MV_CODEC_COUNT; i++) mv_codec_destroy(e->codecs_ready[i]);
     pthread_mutex_destroy(&e->job_lock);
     memset(&e->result, 0, sizeof(e->result));
     free(e);
@@ -610,18 +806,23 @@ void mv_engine_connect(mv_engine_t *e, const char *node) {
 
 void mv_engine_disconnect(mv_engine_t *e) { command(e, 0); }
 
+void mv_engine_set_codecs(mv_engine_t *e, uint32_t packed) {
+    if (mv_codec_list_unpack(packed).count) atomic_store(&e->codecs, packed);
+}
+
 void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames) {
     mic_block_t b;
     if (frames > MV_BLOCK_MAX) frames = MV_BLOCK_MAX;
     memcpy(b.s, mono, (size_t)frames * sizeof(int16_t));
     b.n = (uint16_t)frames;
     b.end = 0;
+    b.why = 0;
     /* keep one slot free so the end mark can always be queued */
     if (mv_ring_count(&e->mic) < MIC_BLOCKS - 1) mv_ring_write(&e->mic, &b, 1);
 }
 
-void mv_engine_mic_end(mv_engine_t *e) {
-    mic_block_t b = {{0}, 0, 1};
+void mv_engine_mic_end(mv_engine_t *e, int why) {
+    mic_block_t b = {{0}, 0, 1, (uint16_t)why};
     mv_ring_write(&e->mic, &b, 1);
 }
 
@@ -631,6 +832,10 @@ void mv_engine_speaker(mv_engine_t *e, int16_t *mono, int frames) {
 }
 
 int mv_engine_ready(const mv_engine_t *e) { return atomic_load(&((mv_engine_t *)e)->ready); }
+
+int mv_engine_rx_active(const mv_engine_t *e) {
+    return atomic_load(&((mv_engine_t *)e)->rx_active);
+}
 
 void mv_engine_status(mv_engine_t *e, mv_status_t *out) {
     *out = e->status_buf[atomic_load(&e->status_active)];

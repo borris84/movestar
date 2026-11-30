@@ -36,15 +36,15 @@ int main(void) {
     /* key: tone, guard, then capture, never both at once */
     r = run(1, MV_RELEASE_NONE, 200);
     CHECK(r.toned_while_capturing == 0 && r.tone_blocks > 0 && r.ends == 0);
-    CHECK(r.first_capture_block * BLOCK >= MV_PTT_TONE_FRAMES + MV_PTT_GUARD_FRAMES);
-    CHECK(r.first_capture_block * BLOCK <
-          MV_PTT_TONE_FRAMES + MV_PTT_GUARD_FRAMES + 4 * BLOCK);
+    int tone_len = (int)mv_cue_length(MV_CUE_KEY);
+    CHECK(r.first_capture_block * BLOCK >= tone_len + MV_PTT_GUARD_FRAMES);
+    CHECK(r.first_capture_block * BLOCK < tone_len + MV_PTT_GUARD_FRAMES + 4 * BLOCK);
     /* release: one end mark, no further capture, then the tone */
     r = run(0, MV_RELEASE_NONE, 100);
     CHECK(r.ends == 1 && r.captured == 0 && r.tone_blocks > 0 && p.release_seq == 0);
 
     /* a quick tap during the tone or the guard sends nothing and ends silently */
-    for (int held = 1; held * BLOCK < MV_PTT_TONE_FRAMES + MV_PTT_GUARD_FRAMES; held += 3) {
+    for (int held = 1; held * BLOCK < tone_len + MV_PTT_GUARD_FRAMES; held += 3) {
         mv_ptt_init(&p);
         r = run(2, MV_RELEASE_NONE, held);
         run_t after = run(0, MV_RELEASE_NONE, 50);
@@ -83,6 +83,38 @@ int main(void) {
         CHECK(r.captured == 0 && p.state == MV_PTT_IDLE);
     }
     CHECK((uint32_t)MV_PTT_TIMEOUT_FRAMES == 180u * 44100u);
+
+    /* each key sound: still never captured; silent means only the guard */
+    for (int style = 0; style < MV_KEY_STYLES; style++) {
+        mv_ptt_init(&p);
+        p.style = (mv_key_style_t)style;
+        r = run(1, MV_RELEASE_NONE, 200);
+        run_t up = run(0, MV_RELEASE_NONE, 100);
+        CHECK(r.toned_while_capturing == 0 && r.captured > 0 && up.ends == 1);
+        int cue = style == MV_KEY_BLIP    ? (int)mv_cue_length(MV_CUE_KEY)
+                  : style == MV_KEY_CLICK ? (int)mv_cue_length(MV_CUE_CLICK)
+                                          : 0;
+        CHECK(r.first_capture_block * BLOCK >= cue + MV_PTT_GUARD_FRAMES);
+        CHECK(r.first_capture_block * BLOCK < cue + MV_PTT_GUARD_FRAMES + 4 * BLOCK);
+        if (style == MV_KEY_SILENT) CHECK(r.tone_blocks == 0 && up.tone_blocks == 0);
+        else CHECK(r.tone_blocks > 0 && up.tone_blocks > 0);
+    }
+    /* the level setting scales the sound */
+    float quiet = 0, loud = 0;
+    for (int db = -30; db <= -10; db += 20) {
+        mv_cue_t c;
+        mv_cue_play(&c, MV_CUE_END_BEEP, db);
+        float peak = 0, buf[BLOCK];
+        for (int i = 0; i < 60; i++) {
+            memset(buf, 0, sizeof(buf));
+            mv_cue_mix(&c, BLOCK, buf);
+            for (int k = 0; k < BLOCK; k++) peak = fmaxf(peak, fabsf(buf[k]));
+        }
+        CHECK(c.kind == MV_CUE_NONE);
+        if (db == -30) quiet = peak;
+        else loud = peak;
+    }
+    CHECK(loud > quiet * 9.0f && loud < quiet * 11.0f && loud <= 32767 * 0.317f);
     puts("ok");
     return 0;
 }

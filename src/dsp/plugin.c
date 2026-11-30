@@ -18,12 +18,17 @@
 #define UI_STALL_FRAMES (MV_PTT_RATE * 3 / 2)
 #define DUCK_12DB 0.25119f
 
+/* End-of-over sound styles, in the order the UI offers them. */
+enum { END_BEEP = 0, END_CHIRP, END_OFF, END_STYLES };
+
 typedef struct {
     mv_engine_t *engine;
 
     /* from set_param */
     atomic_int parked, duck;
     atomic_uint key_id, host_state_age;
+    atomic_int key_style, key_db, end_style, end_db;
+    atomic_uint config_rev;
 
     /* from render_block */
     atomic_int tx_state;
@@ -31,6 +36,9 @@ typedef struct {
 
     /* render_block private */
     mv_ptt_t ptt;
+    mv_cue_t end_cue;
+    int rx_was_active;
+    uint32_t releases_seen;
     float rx_gain;
 } movestar_t;
 
@@ -51,6 +59,8 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     mv_ptt_init(&m->ptt);
     m->rx_gain = 1.0f;
     atomic_store(&m->duck, 1);
+    atomic_store(&m->key_db, -20);
+    atomic_store(&m->end_db, -20);
     atomic_store(&m->host_state_age, UI_STALL_FRAMES + 1);
     m->engine = mv_engine_create(module_dir ? module_dir : ".", mv_log);
     if (!m->engine) {
@@ -77,6 +87,28 @@ static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
     (void)source;
 }
 
+static int within(int v, int low, int high, int fallback) {
+    return v >= low && v <= high ? v : fallback;
+}
+
+/* "revision|duck|key style,key dB,end style,end dB|codec,codec,..." */
+static void configure(movestar_t *m, const char *val) {
+    unsigned rev;
+    int duck, ks, kdb, es, edb;
+    char codecs[64];
+    if (sscanf(val, "%u|%d|%d,%d,%d,%d|%63s", &rev, &duck, &ks, &kdb, &es, &edb, codecs) != 7)
+        return;
+    mv_codec_list_t list = mv_codec_list_parse(codecs);
+    if (!list.count) return;
+    mv_engine_set_codecs(m->engine, mv_codec_list_pack(&list));
+    atomic_store(&m->duck, duck != 0);
+    atomic_store(&m->key_style, within(ks, 0, MV_KEY_STYLES - 1, 0));
+    atomic_store(&m->key_db, within(kdb, -40, -6, -20));
+    atomic_store(&m->end_style, within(es, 0, END_STYLES - 1, 0));
+    atomic_store(&m->end_db, within(edb, -40, -6, -20));
+    atomic_store(&m->config_rev, rev);
+}
+
 /* Names "load", "unload" and "__ready" belong to Schwung; never use them. */
 static void set_param(void *instance, const char *key, const char *val) {
     movestar_t *m = instance;
@@ -94,8 +126,8 @@ static void set_param(void *instance, const char *key, const char *val) {
     } else if (strcmp(key, "disconnect") == 0) {
         atomic_store(&m->key_id, 0);
         mv_engine_disconnect(m->engine);
-    } else if (strcmp(key, "duck") == 0) {
-        atomic_store(&m->duck, val[0] == '1');
+    } else if (strcmp(key, "config") == 0) {
+        configure(m, val);
     }
 }
 
@@ -111,14 +143,17 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
         /* ';' and '=' delimit the string */
         for (char *p = s.message; *p; p++)
             if (*p == ';' || *p == '=') *p = ' ';
+        const mv_codec_info_t *codec =
+            s.codec >= 0 ? mv_codec_info((mv_codec_id_t)s.codec) : NULL;
         n = snprintf(buf, (size_t)buf_len,
-                     "link=%d;ready=%d;rx=%d;failed=%d;ev=%u;node=%s;msg=%s;"
-                     "tx=%d;txs=%u;rel=%u;why=%u;parked=%d;duck=%d",
+                     "link=%d;ready=%d;rx=%d;failed=%d;ev=%u;node=%s;msg=%s;codec=%s;buf=%d;"
+                     "tx=%d;txs=%u;rel=%u;why=%u;parked=%d;cfg=%u",
                      (int)s.link, s.ready, s.rx, s.failed, s.event, s.node, s.message,
+                     codec ? codec->key : "", s.buffer_ms,
                      atomic_load(&m->tx_state),
                      atomic_load(&m->tx_frames) / MV_PTT_RATE, atomic_load(&m->release_seq),
                      atomic_load(&m->release_why), atomic_load(&m->parked),
-                     atomic_load(&m->duck));
+                     atomic_load(&m->config_rev));
     }
     return (n >= 0 && n < buf_len) ? n : -1;
 }
@@ -150,6 +185,8 @@ static void render_block(void *instance, int16_t *out, int frames) {
     else if (parked) hold = MV_RELEASE_BACKGROUND;
     else if (age > UI_STALL_FRAMES) hold = MV_RELEASE_UI_STALLED;
 
+    m->ptt.style = (mv_key_style_t)atomic_load(&m->key_style);
+    m->ptt.level_db = atomic_load(&m->key_db);
     float tone[MV_BLOCK_MAX];
     mv_ptt_out_t p = mv_ptt_block(&m->ptt, atomic_load(&m->key_id), hold, frames, tone);
 
@@ -160,7 +197,25 @@ static void render_block(void *instance, int16_t *out, int frames) {
         for (int i = 0; i < frames; i++) mono[i] = in[2 * i]; /* left channel */
         mv_engine_mic(m->engine, mono, frames);
     }
-    if (p.end) mv_engine_mic_end(m->engine);
+    if (p.end) {
+        int forced = m->ptt.release_seq != m->releases_seen;
+        mv_engine_mic_end(m->engine, forced ? (int)m->ptt.release_reason : MV_RELEASE_NONE);
+    }
+    m->releases_seen = m->ptt.release_seq;
+
+    /* A sound when the far end's over has finished playing. Never while keyed:
+     * the speaker feeds the mic. */
+    int rx_active = mv_engine_rx_active(m->engine);
+    if (m->ptt.state != MV_PTT_IDLE) {
+        mv_cue_stop(&m->end_cue);
+    } else if (m->rx_was_active && !rx_active && mv_engine_ready(m->engine)) {
+        int style = atomic_load(&m->end_style);
+        if (style != END_OFF)
+            mv_cue_play(&m->end_cue, style == END_CHIRP ? MV_CUE_END_CHIRP : MV_CUE_END_BEEP,
+                        atomic_load(&m->end_db));
+    }
+    m->rx_was_active = rx_active;
+    mv_cue_mix(&m->end_cue, frames, tone);
 
     atomic_store(&m->tx_state, (int)m->ptt.state);
     atomic_store(&m->tx_frames, m->ptt.state == MV_PTT_TX ? m->ptt.tx_frames : 0);

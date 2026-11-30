@@ -2,11 +2,10 @@
 
 #include <math.h>
 
-#define N (MV_LIMITER_LOOKAHEAD + 1)
 #define RELEASE_SECONDS 0.1
 
 void mv_limiter_reset(mv_limiter_t *l) {
-    for (int i = 0; i < N; i++) {
+    for (int i = 0; i <= MV_LIMITER_MAX_LOOKAHEAD; i++) {
         l->delay[i] = 0.0f;
         l->need[i] = 1.0f;
         l->held[i] = 1.0f;
@@ -18,6 +17,9 @@ void mv_limiter_reset(mv_limiter_t *l) {
 void mv_limiter_init(mv_limiter_t *l, float ceiling, int sample_rate) {
     l->ceiling = ceiling;
     l->release = (float)exp(-1.0 / (RELEASE_SECONDS * sample_rate));
+    l->lookahead = sample_rate / 500;
+    if (l->lookahead < 1) l->lookahead = 1;
+    if (l->lookahead > MV_LIMITER_MAX_LOOKAHEAD) l->lookahead = MV_LIMITER_MAX_LOOKAHEAD;
     mv_limiter_reset(l);
 }
 
@@ -25,6 +27,7 @@ void mv_limiter_init(mv_limiter_t *l, float ceiling, int sample_rate) {
  * (in its minimum) the sample now leaving the delay line, so their mean is never
  * more than the gain that sample requires. */
 void mv_limiter_process(mv_limiter_t *l, const float *in, float *out, size_t n) {
+    const int N = l->lookahead + 1;
     for (size_t i = 0; i < n; i++) {
         float x = in[i];
         if (!isfinite(x)) x = 0.0f;

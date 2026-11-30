@@ -7,10 +7,12 @@
 #ifndef MV_PTT_H
 #define MV_PTT_H
 
+#include "cue.h"
+
 #include <stdint.h>
 
-#define MV_PTT_RATE 44100
-#define MV_PTT_TONE_FRAMES (MV_PTT_RATE * 60 / 1000)
+#define MV_PTT_RATE MV_CUE_RATE
+#define MV_PTT_ALERT_DB (-20)
 #define MV_PTT_GUARD_FRAMES (MV_PTT_RATE * 30 / 1000)
 #define MV_PTT_TIMEOUT_FRAMES (MV_PTT_RATE * 180u) /* app_rpt's default totime */
 
@@ -25,7 +27,8 @@ typedef enum {
     MV_RELEASE_TIMEOUT
 } mv_release_t;
 
-typedef enum { MV_TONE_NONE = 0, MV_TONE_KEY, MV_TONE_UNKEY, MV_TONE_ALERT } mv_tone_t;
+/* The sound at key down and key up. The forced-release alert always plays. */
+typedef enum { MV_KEY_BLIP = 0, MV_KEY_CLICK, MV_KEY_SILENT, MV_KEY_STYLES } mv_key_style_t;
 
 typedef struct {
     mv_ptt_state_t state;
@@ -33,9 +36,9 @@ typedef struct {
     uint32_t pos, tx_frames, timeout_frames;
     uint32_t release_seq;
     mv_release_t release_reason;
-    mv_tone_t tone;
-    uint32_t tone_pos;
-    float tone_phase;
+    mv_cue_t cue;
+    mv_key_style_t style;
+    int level_db;
 } mv_ptt_t;
 
 typedef struct {

@@ -2,6 +2,7 @@ build/
 dist/
 *.o
 *.so
+__pycache__/
 .DS_Store
 .claude/
 

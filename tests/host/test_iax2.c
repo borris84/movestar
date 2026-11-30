@@ -52,7 +52,7 @@ static uint64_t now;
 static void start(void) {
     mv_iax_callbacks_t cb = {NULL, on_send, on_voice, on_key, on_text};
     mv_iax_init(&c, &cb);
-    mv_iax_dial_t d = {"506316", "N0CALL", TOKEN, "allstar-public", "allstar", 1234};
+    mv_iax_dial_t d = {"506316", "N0CALL", TOKEN, "allstar-public", "allstar", 1234, 4};
     n_sent = rd = n_voice = keys = unkeys = 0;
     s_oseq = s_iseq = 0;
     now = 1000;
@@ -91,7 +91,8 @@ static void check_ie(const pkt_t *p, int type, const char *want) {
 
 /* a full frame from the node; oseq < 0 means "next in sequence" */
 static void node_full(int type, int sub, uint32_t ts, const void *data, size_t len, int oseq) {
-    uint8_t f[600];
+    uint8_t f[MV_IAX_MAX_FRAME];
+    CHECK(len <= sizeof(f) - 12);
     int numbered = !(type == 6 && (sub == 4 || sub == 10 || sub == 18 || sub == 40));
     uint8_t o = oseq >= 0 ? (uint8_t)oseq : s_oseq;
     uint8_t h[12] = {0x80, PEER, 1234 >> 8, 1234 & 0xFF, (uint8_t)(ts >> 24), (uint8_t)(ts >> 16),
@@ -174,7 +175,7 @@ int main(void) {
 
     /* ---- transmit: nothing until the node can hear it ---- */
     uint8_t mic[160] = {0x22};
-    mv_iax_voice(&c, mic, now);
+    mv_iax_voice(&c, mic, 160, now);
     CHECK(rd == n_sent && !mv_iax_ready(&c, now));
     CHECK(!mv_iax_ready(&c, now + MV_IAX_READY_MS)); /* answered is not enough */
     node_link_list();
@@ -184,13 +185,13 @@ int main(void) {
     mv_iax_key(&c, now);
     p = expect(4, 12);
     uint32_t last = ts_of(p);
-    mv_iax_voice(&c, mic, now);
+    mv_iax_voice(&c, mic, 160, now);
     p = expect(2, 4);
     CHECK(p->n == 172 && ts_of(p) > last);
     last = ts_of(p);
     for (int i = 0; i < 10; i++) {
         now += 20;
-        mv_iax_voice(&c, mic, now);
+        mv_iax_voice(&c, mic, 160, now);
         p = take();
         CHECK(!(p->b[0] & 0x80) && p->n == 164);
         uint16_t low = (uint16_t)((p->b[2] << 8) | p->b[3]);
@@ -205,14 +206,14 @@ int main(void) {
     CHECK(ts_of(p) > last);
     /* the next over starts with a full frame again */
     now += 1000;
-    mv_iax_voice(&c, mic, now);
+    mv_iax_voice(&c, mic, 160, now);
     expect(2, 4);
     /* a full frame whenever the high timestamp bits change */
     int fulls = 0;
     for (int i = 0; i < 3400; i++) {
         now += 20;
         n_sent = rd = 0;
-        mv_iax_voice(&c, mic, now);
+        mv_iax_voice(&c, mic, 160, now);
         if (n_sent && (sent[0].b[0] & 0x80)) {
             fulls++;
             s_iseq = (uint8_t)(sent[0].b[8] + 1);
@@ -274,7 +275,7 @@ int main(void) {
     accept_and_answer();
     node_link_list();
     now += 700;
-    mv_iax_voice(&c, mic, now);
+    mv_iax_voice(&c, mic, 160, now);
     expect(2, 4);
     mv_iax_hangup(&c, now);
     expect(4, 13);
@@ -361,6 +362,75 @@ int main(void) {
     static const uint8_t gsm[] = {9, 4, 0, 0, 0, 2};
     node_full(6, 7, 5, gsm, sizeof(gsm), -1);
     CHECK(c.failed && strstr(c.reason, "codec"));
+
+    /* ---- codecs ---- */
+    static const struct {
+        uint64_t format;
+        uint8_t sub;
+        size_t len;
+    } codecs[] = {{1u << 15, 0x80 | 15, 640}, {1u << 12, 0x80 | 12, 160},
+                  {1ull << 34, 0x80 | 34, 77}, {1u << 5, 1u << 5, 80}, {2, 2, 33}};
+    for (size_t k = 0; k < sizeof(codecs) / sizeof(codecs[0]); k++) {
+        mv_iax_callbacks_t cb = {NULL, on_send, on_voice, on_key, on_text};
+        mv_iax_init(&c, &cb);
+        uint64_t f = codecs[k].format;
+        mv_iax_dial_t d = {"506316", "N0CALL", TOKEN, "allstar-public", "allstar", 1234, f};
+        n_sent = rd = n_voice = 0;
+        s_oseq = s_iseq = 0;
+        CHECK(mv_iax_dial(&c, &d, now));
+        p = expect(6, 1);
+        v = ie(p, 55, &n); /* 64-bit capability */
+        CHECK(v && n == 9 && v[0] == 0);
+        uint64_t got = 0;
+        for (int i = 1; i < 9; i++) got = got << 8 | v[i];
+        CHECK(got == f);
+        v = ie(p, 9, &n);
+        CHECK(v && n == 4 && (uint32_t)((v[0] << 24) | (v[1] << 16) | (v[2] << 8) | v[3]) ==
+                                 (uint32_t)f);
+        uint8_t fmt2[11] = {56, 9, 0};
+        for (int i = 0; i < 8; i++) fmt2[3 + i] = (uint8_t)(f >> (56 - 8 * i));
+        node_full(6, 7, 5, fmt2, sizeof(fmt2), -1);
+        expect(6, 4);
+        CHECK(c.state == MV_IAX_ACCEPTED);
+        node_full(4, 4, 9, NULL, 0, -1);
+        expect(6, 4);
+        node_link_list();
+        now += MV_IAX_READY_MS;
+        uint8_t payload[640];
+        memset(payload, 0x11, sizeof(payload));
+        mv_iax_voice(&c, payload, codecs[k].len, now);
+        p = expect(2, codecs[k].sub);
+        CHECK(p->n == 12 + codecs[k].len);
+        now += 20;
+        mv_iax_voice(&c, payload, codecs[k].len, now);
+        p = take();
+        CHECK(p->n == 4 + codecs[k].len);
+        /* voice in another codec is acknowledged and dropped */
+        fuzzing = 1;
+        unsigned before_sum = fuzz_sum;
+        node_full(2, codecs[k].sub == 4 ? 2 : 4, 100, payload, 160, -1);
+        CHECK(fuzz_sum == before_sum);
+        node_full(2, codecs[k].sub, 120, payload, codecs[k].len, -1);
+        CHECK(fuzz_sum == before_sum + 0x11 * codecs[k].len);
+        fuzzing = 0;
+    }
+    /* a refused codec is reported so that the next can be tried */
+    start();
+    expect(6, 1);
+    static const uint8_t nocodec[] = {22, 25, 'U', 'n', 'a', 'b', 'l', 'e', ' ', 't', 'o', ' ',
+                                      'n', 'e', 'g', 'o', 't', 'i', 'a', 't', 'e', ' ', 'c',
+                                      'o', 'd', 'e', 'c'};
+    node_full(6, 6, 1, nocodec, sizeof(nocodec), -1);
+    CHECK(c.state == MV_IAX_ENDED && c.codec_refused);
+    start();
+    expect(6, 1);
+    node_full(6, 6, 1, cause, sizeof(cause), -1);
+    CHECK(!c.codec_refused);
+    /* two codecs at once, or none, are not a valid offer */
+    mv_iax_dial_t two = {"506316", "N0CALL", TOKEN, "allstar-public", "allstar", 1, 6};
+    CHECK(!mv_iax_dial(&c, &two, now));
+    two.format = 0;
+    CHECK(!mv_iax_dial(&c, &two, now));
 
     /* frames for another call are ignored */
     start();
