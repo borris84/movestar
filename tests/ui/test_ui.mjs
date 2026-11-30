@@ -1,14 +1,16 @@
-/* Runs src/ui.js against a stubbed Schwung host and a pretend DSP. Checks
+/* Runs the UI (src/ui, joined as the build joins it) against a stubbed Schwung
+ * host and a pretend DSP. Checks
  * wiring, PTT behaviour and wording; the real host, speech, LEDs and parking are
  * only proven on the device. */
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const root = new URL('../../', import.meta.url);
-const source = readFileSync(new URL('src/ui.js', root), 'utf8');
+const source = readdirSync(new URL('src/ui/', root)).filter((f) => f.endsWith('.js')).sort()
+    .map((f) => readFileSync(new URL('src/ui/' + f, root), 'utf8')).join('');
 const plugin = readFileSync(new URL('src/dsp/plugin.c', root), 'utf8');
 
 /* Every status key the UI reads must be one the DSP sends, and every param the
@@ -19,7 +21,9 @@ const sent = new Set([...format.replace(/"\s*\n\s*"/g, '').matchAll(/(\w+)=%/g)]
 const read = new Set([
     ...[...source.matchAll(/\bnum\('(\w+)'\)/g)].map((m) => m[1]),
     ...[...source.matchAll(/status\.(\w+)/g)].map((m) => m[1]),
+    ...[...source.matchAll(/\bid: '(\w+)', result: '(\w+)'/g)].flatMap((m) => [m[1], m[2]]),
 ]);
+assert.ok(read.has('cfs') && read.has('str'), 'request status keys are checked');
 assert.ok(read.size > 5);
 for (const key of read) assert.ok(sent.has(key), 'DSP does not send status key ' + key);
 const handled = new Set([...plugin.matchAll(/strcmp\(key, "(\w+)"\) == 0/g)].map((m) => m[1]));
@@ -30,11 +34,15 @@ const RESERVED = ['load', 'unload', '__ready'];
 for (const key of RESERVED) assert.ok(!handled.has(key), 'DSP uses reserved param ' + key);
 
 const spoken = [];
+const screen = [];
 const writes = [];
 const leds = {};
 const files = {};
 const DIR = '/data/UserData/schwung/modules/tools/movestar';
 const SETTINGS = DIR + '/state/ui-settings.json';
+const PASSWORD = DIR + '/secrets/password.txt';
+const DIRECTORY = DIR + '/state/nodedb.txt';
+const LOG_FLAG = '/data/UserData/schwung/debug_log_on';
 let n_before = 0;
 let autoAck = true; /* the pretend DSP acknowledges its settings */
 let suspended = 0;
@@ -43,7 +51,8 @@ let dspUp = true;
 const dsp = {};
 const resetDsp = () => Object.assign(dsp, {
     link: 0, ready: 0, rx: 0, failed: 0, ev: 0, node: '', msg: '', tx: 0, txs: 0, rel: 0,
-    why: 0, parked: 0, codec: '', buf: 80, cfg: 0,
+    why: 0, parked: 0, codec: '', buf: 80, cfg: 0, dbs: 0, dbr: 0, sts: 0, str: 0, cfs: 0,
+    cfr: 0, pws: 0, pwr: 0,
 });
 resetDsp();
 
@@ -53,11 +62,47 @@ const hostSet = (k, v) => {
     assert.ok(handled.has(k), 'DSP ignores param "' + k + '"');
     writes.push([k, v]);
     if (k === 'config' && autoAck) dsp.cfg = Number(String(v).split('|')[0]);
+    const job = JOBS[k];
+    if (!job || !autoAck) return;
+    const bar = String(v).indexOf('|');
+    const arg = String(v).slice(bar + 1);
+    const result = job.run(arg);
+    if (result === undefined) return; /* still working */
+    dsp[job.id] = Number(String(v).slice(0, bar));
+    dsp[job.result] = result;
+};
+/* What the pretend DSP's file worker does. */
+const server = { directory: null, stats: {}, saveResult: 1 };
+const JOBS = {
+    save_config: { id: 'cfs', result: 'cfr', run: (body) => {
+        if (server.saveResult === 1) files[DIR + '/config.json'] = body;
+        return server.saveResult;
+    } },
+    save_password: { id: 'pws', result: 'pwr', run: (pw) => {
+        if (server.saveResult === 1) files[PASSWORD] = pw;
+        return server.saveResult;
+    } },
+    dir_update: { id: 'dbs', result: 'dbr', run: () => {
+        if (server.directory === null) return 6;
+        if (files[DIRECTORY] === server.directory) return 2;
+        files[DIRECTORY] = server.directory;
+        return 1;
+    } },
+    dir_stats: { id: 'sts', result: 'str', run: (node) => {
+        const access = server.stats[node];
+        if (access === 'later') return undefined;
+        if (access === undefined) return 3;
+        files[DIR + '/state/stats.json'] =
+            JSON.stringify({ node: { name: Number(node), access_webtransceiver: access } });
+        return 1;
+    } },
 };
 globalThis.__shared = {
     MoveBack: 51, MoveMainButton: 3, MoveMainKnob: 14, MovePlay: 85, MoveDelete: 119,
     MoveShift: 49,
     MovePad1: 68, Black: 0, DarkGrey: 119, Red: 127, Green: 126,
+    MoveRow1: 43, MoveCopy: 60, MoveLeft: 62, MoveRight: 63, MoveStep1: 16,
+    LightGrey: 118, White: 120, Blue: 33, Purple: 22, AzureBlue: 16,
     WhiteLedOff: 0, WhiteLedDim: 16, WhiteLedBright: 124,
     decodeDelta: (v) => (v === 0 ? 0 : v < 64 ? v : v - 128),
     setLED: (n, c) => { leds[n] = c; },
@@ -70,7 +115,9 @@ globalThis.__shared = {
     }),
 };
 Object.assign(globalThis, {
-    clear_screen() {}, host_flush_display() {},
+    clear_screen() {}, host_flush_display() {}, fill_rect() {},
+    print: (x, y, text) => { assert.equal(typeof text, 'string'); screen.push(text); },
+    host_file_exists: (p) => p in files,
     host_send_screenreader: (t) => spoken.push('direct:' + t),
     host_suspend_overtake: () => { suspended++; },
     host_read_file: (p) => (p in files ? files[p] : null),
@@ -112,6 +159,8 @@ const fresh = (config, stored) => {
     resetDsp();
     for (const k of Object.keys(files)) delete files[k];
     if (config !== undefined) files[DIR + '/config.json'] = JSON.stringify(config);
+    if (config && config.callsign) files[PASSWORD] = 'secret';
+    Object.assign(server, { directory: null, stats: {}, saveResult: 1 });
     if (stored !== undefined) files[SETTINGS] = stored;
     writes.length = 0;
     spoken.length = 0;
@@ -194,7 +243,7 @@ assert.equal(keyed(), second, 'a momentary pad does not drop the latch');
 dsp.tx = 3; dsp.txs = 75;
 tick();
 let n = spoken.length;
-goto(3);
+goto(4);
 dsp.rx = 1;
 tick();
 assert.equal(spoken.length, n);
@@ -224,13 +273,13 @@ assert.ok(keyed() > 0, 'one press keys again (the old latch was cleared)');
 play(true); play(false);
 
 /* mode settings are separate and saved */
-goto(3); click();
+goto(4); click();
 assert.equal(last(), 'Play PTT: Momentary');
 play(true); assert.ok(keyed() > 0); play(false); assert.equal(keyed(), 0);
-goto(3); click();
+goto(4); click();
 assert.equal(last(), 'Play PTT: Off');
 play(true); assert.equal(keyed(), 0); play(false);
-goto(4); click();
+goto(5); click();
 assert.equal(last(), 'Pad PTT: Latching');
 pad(true); pad(false); assert.ok(keyed() > 0); pad(true); pad(false); assert.equal(keyed(), 0);
 const stored = () => JSON.parse(files[SETTINGS]);
@@ -310,7 +359,7 @@ const shift = (down) => midi(0xB0, 49, down ? 127 : 0);
 const back = () => midi(0xB0, 51, 127);
 const enabledList = () => configParts(lastWrite('config'))[3];
 fresh({ favorites: '506316' });
-goto(5);
+goto(6);
 click();
 assert.match(last(), /^Codecs\..*S lin 16: On, priority 1 of 6/);
 click();
@@ -348,7 +397,7 @@ assert.equal(suspended, 0);
 assert.equal(last(), 'Codecs');
 
 /* the Sounds screen */
-goto(6);
+goto(7);
 click();
 assert.match(last(), /^Sounds\. Key sound: Blip/);
 click();
@@ -368,7 +417,7 @@ for (const bad of ['{', 'null', '{"node":"12","play":9,"pad":"1","duck":-1}',
     '{"codecs":["zzz","gsm","gsm"],"keySound":-1}']) {
     dsp.cfg = 0;
     fresh({ favorites: '506316' }, bad);
-    goto(3);
+    goto(4);
     assert.equal(last(), 'Play PTT: Latching', bad);
     const parts = configParts(lastWrite('config'));
     assert.equal(parts[2], '0,-20,0,-20', bad);
@@ -381,4 +430,436 @@ for (let i = 0; i < 10; i++) {
     turn(1);
     assert.ok(!/undefined|NaN/.test(last()), last());
 }
+/* ---- navigation ----------------------------------------------------------- */
+
+const CONFIG = DIR + '/config.json';
+now += 1.8e12; /* a realistic clock for ages and dates */
+const NODES = '2000|WB6NIL|ASL Public Hub|East\n' +
+    '55553| Parrot+|enhanced parrot|Plano, TX\r\n' +
+    '506316|N2DYI||Newark, NJ\n' +
+    '506318|N2DYI|Blind Hams Overflow|Zachary, Louisiana\n' +
+    '600000|W1AW|Club station|Newington, CT\n' +
+    '600001|KW1AWX|Other|Newington, CT\n' +
+    'junk line\n';
+const press = (note) => { midi(0x90, note, 90); midi(0x80, note, 0); };
+const cc = (n, v = 127) => midi(0xB0, n, v);
+const wheelClick = () => click();
+const BACK = 51, DEL = 119, LEFT = 62, RIGHT = 63, COPY = 60, TRACK1 = 43, SHIFT = 49;
+const spokenSince = (n) => spoken.slice(n).join(' | ');
+const configNow = () => JSON.parse(files[CONFIG]);
+const startAt = (config, extra = {}) => {
+    resetDsp();
+    for (const k of Object.keys(files)) delete files[k];
+    if (config) files[CONFIG] = JSON.stringify(config);
+    if (extra.password !== false) files[PASSWORD] = 'secret';
+    if (extra.directory !== false) files[DIRECTORY] = NODES;
+    if (extra.log) files[LOG_FLAG] = '';
+    files[SETTINGS] = JSON.stringify(Object.assign({ dbChecked: now }, extra.settings));
+    Object.assign(server, { directory: NODES, stats: { 506316: '1', 2000: '1', 600000: '0' },
+        saveResult: 1 });
+    autoAck = true;
+    writes.length = 0;
+    spoken.length = 0;
+    globalThis.overtakeParked = false;
+    globalThis.init();
+    tick(); tick(); tick(); /* settings acknowledged, startup requests answered */
+};
+const turnTo = (text) => {
+    for (let i = 0; i < 80; i++) turn(-1);
+    turn(1); turn(-1); /* reads the first item out */
+    for (let i = 0; i < 80; i++) {
+        if (last().startsWith(text)) return;
+        turn(1);
+    }
+    assert.fail('no item "' + text + '", last ' + last());
+};
+const openItem = (text) => { turnTo(text); wheelClick(); tick(); };
+
+/* keyboard pads, as laid out on the surface */
+const PAGES = ['abcdefghijklmnopqrstuvwxyz', '1234567890.-_@!#$%&*+=?/',
+    '"\'(),:;<>[\\]^`{|}~'];
+const noteAt = (i) => 68 + (3 - Math.floor(i / 8)) * 8 + (i % 8);
+const KEY = { case: 71, page: 72, space: 73, del: 74, done: 75 };
+/* Starts on the letters page, and leaves page and case as it found them. */
+function typePads(text, caps = false) {
+    let page = 0;
+    const initial = caps;
+    for (const ch of text) {
+        if (ch === ' ') { press(KEY.space); continue; }
+        const low = ch.toLowerCase();
+        const target = PAGES.findIndex((p) => p.includes(low));
+        assert.ok(target >= 0, 'no key for ' + ch);
+        while (page !== target) { press(KEY.page); page = (page + 1) % 3; }
+        if (low !== ch.toUpperCase() && (ch !== low) !== caps) { press(KEY.case); caps = !caps; }
+        press(noteAt(PAGES[page].indexOf(low)));
+    }
+    while (page !== 0) { press(KEY.page); page = (page + 1) % 3; }
+    if (caps !== initial) press(KEY.case);
+}
+const DIGIT = { 1: 92, 2: 93, 3: 94, 4: 84, 5: 85, 6: 86, 7: 76, 8: 77, 9: 78, 0: 69 };
+const typeDigits = (n) => { for (const d of String(n)) press(DIGIT[d]); };
+
+/* every printable character can be typed */
+const printable = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i));
+for (const ch of printable) {
+    assert.ok(ch === ' ' || PAGES.some((p) => p.includes(ch.toLowerCase())), 'missing ' + ch);
+}
+
+/* first run: no account, no directory */
+startAt(null, { password: false, directory: false, settings: { dbChecked: 0 } });
+assert.match(spoken[0], /Set your call sign and password in Account/);
+assert.ok(lastWrite('dir_update'), 'the directory is fetched on first use');
+assert.equal(files[DIRECTORY], NODES);
+assert.ok(JSON.parse(files[SETTINGS]).dbChecked > 0);
+assert.ok(!spoken.some((t) => /Directory/.test(t)), 'silently');
+/* not again while it is fresh */
+startAt({ callsign: 'N0CALL' });
+tick(); tick();
+assert.equal(lastWrite('dir_update'), undefined);
+startAt({ callsign: 'N0CALL' }, { settings: { dbChecked: now - 25 * 3600 * 1000 } });
+tick();
+assert.ok(lastWrite('dir_update'), 'after a day it checks for changes');
+
+/* call signs accompany node numbers, spoken letter by letter */
+startAt({ callsign: 'N0CALL', favorites: '506318 | Overflow\n55553\n506316 | n2dyi' });
+assert.equal(spoken[0], 'Movestar. node 5 0 6 3 1 8, N 2 D Y I, Overflow');
+screen.length = 0;
+goto(1); click();
+assert.equal(last(), 'Node: 5 5 5 5 3, Parrot+');
+click();
+assert.equal(last(), 'Node: 5 0 6 3 1 6, N 2 D Y I', 'a name equal to the call is not repeated');
+
+/* quick connect from the track button, then a number on the keypad */
+cc(TRACK1);
+assert.match(last(), /^Quick connect\. Recent/);
+openItem('Enter node');
+assert.match(last(), /^Enter a node number/);
+assert.equal(leds[92], 120);
+assert.equal(leds[68], 127);
+assert.equal(leds[70], 126);
+assert.equal(leds[95], 0);
+typeDigits('60');
+assert.equal(last(), '0');
+press(70); /* done: too short, stays open */
+assert.equal(last(), 'A node number has 4 to 7 digits');
+typeDigits('00');
+press(68);
+assert.equal(last(), 'deleted 0');
+cc(DEL);
+assert.equal(last(), 'deleted 0');
+typeDigits('00');
+cc(LEFT);
+assert.equal(last(), 'cursor after 0');
+cc(RIGHT); cc(RIGHT);
+assert.equal(last(), 'cursor at end, after 0');
+play(true); play(false);
+tick();
+assert.equal(keyed(), 0, 'no transmitting from the keyboard');
+screen.length = 0;
+tick();
+assert.ok(screen.includes('6000_'), screen.join('/'));
+press(DIGIT[0]); press(DIGIT[0]);
+wheelClick(); /* the wheel rests on Done after typing */
+assert.equal(lastWrite('connect'), '600000');
+assert.equal(leds[92], 0, 'keyboard lights cleared');
+Object.assign(dsp, { link: 1, node: '600000', ev: 1 });
+tick();
+assert.equal(last(), 'Connecting to node 6 0 0 0 0 0, W 1 A W');
+
+/* connected: recorded as recent, and shown on the step button once saved */
+Object.assign(dsp, { link: 4, ready: 1, codec: 'ulaw', ev: 2 });
+tick();
+assert.equal(JSON.parse(files[DIR + '/state/recents.json']).list[0].node, '600000');
+n = spoken.length;
+cc(SHIFT); press(18); cc(SHIFT, 0); /* Shift + step 3 */
+tick();
+assert.equal(configNow().speed_dials, '3=600000');
+assert.match(spokenSince(n), /Step 3 saved, node 6 0 0 0 0 0, W 1 A W/);
+assert.equal(configNow().favorites, '506318 | Overflow\n55553\n506316 | n2dyi');
+assert.equal(leds[18], 126, 'green: connected');
+assert.equal(leds[19], 0);
+press(18);
+assert.match(last(), /^Already connected to node 6 0 0/);
+press(19);
+assert.match(last(), /^Step 4 is empty/);
+dsp.link = 0; dsp.ready = 0; dsp.ev++;
+tick();
+assert.equal(leds[18], 118, 'grey: saved');
+press(18);
+assert.equal(lastWrite('connect'), '600000');
+
+/* Copy adds the node in hand to favorites */
+n = spoken.length;
+cc(COPY);
+tick();
+assert.equal(configNow().favorites, '506318 | Overflow\n55553\n506316 | n2dyi\n600000');
+assert.match(spokenSince(n), /Added node 6 0 0 0 0 0, W 1 A W to favorites/);
+cc(COPY);
+assert.equal(last(), 'Already a favorite');
+cc(SHIFT); press(18); cc(SHIFT, 0);
+tick();
+assert.equal(configNow().speed_dials, '', 'saving the same node again clears the button');
+
+/* recents: newest first, with how long ago */
+Object.assign(dsp, { link: 4, ready: 1, node: '2000', ev: dsp.ev + 1 });
+tick();
+dsp.link = 0; dsp.ready = 0; dsp.ev++;
+tick();
+now += 5 * 60000;
+cc(TRACK1);
+openItem('Recent');
+assert.match(last(), /^Recent nodes\. node 2 0 0 0, W B 6 N I L: 5 minutes ago/);
+turn(1);
+assert.match(last(), /^node 6 0 0 0 0 0, W 1 A W/);
+suspended = 0;
+cc(BACK);
+assert.equal(last(), 'Recent');
+cc(BACK);
+assert.match(last(), /^Node: /, 'home, where the cursor was');
+assert.equal(suspended, 0, 'Back walks out of the menus first');
+cc(BACK);
+assert.equal(suspended, 1);
+
+/* favorites: reorder, rename, remove, add; other lines kept */
+startAt({ callsign: 'N0CALL', extra: 7,
+    favorites: '# my nodes\n506318 | Overflow\n\n55553 | Parrot' });
+cc(TRACK1);
+openItem('Favorites');
+assert.match(last(), /^Favorites\..*node 5 0 6 3 1 8/);
+cc(SHIFT); turn(1); cc(SHIFT, 0);
+tick();
+assert.equal(configNow().favorites, '# my nodes\n55553 | Parrot\n\n506318 | Overflow');
+assert.equal(configNow().extra, 7, 'settings we do not know are kept');
+assert.equal(last(), 'node 5 0 6 3 1 8, N 2 D Y I, Overflow, position 2');
+wheelClick(); /* its card */
+assert.match(last(), /^node 5 0 6 3 1 8.*\. Connect$/);
+turnTo('Rename');
+wheelClick();
+assert.match(last(), /^Name for node 5 0 6 3 1 8.* Now: /);
+for (let i = 0; i < 8; i++) cc(DEL);
+assert.equal(last(), 'deleted O');
+typePads('Net | 2');
+press(KEY.done);
+tick();
+assert.match(configNow().favorites, /506318 \| Net {3}2$/);
+turnTo('Favorite');
+n = spoken.length;
+wheelClick();
+tick();
+assert.equal(configNow().favorites, '# my nodes\n55553 | Parrot');
+assert.match(spokenSince(n), /Removed from favorites/);
+cc(BACK);
+turnTo('Add node');
+wheelClick();
+typeDigits('2000');
+press(70);
+tick();
+assert.equal(configNow().favorites, '# my nodes\n55553 | Parrot\n2000');
+
+/* a node card: where it is, and whether it takes app logins */
+startAt({ callsign: 'N0CALL', favorites: '600000' });
+cc(TRACK1); openItem('Favorites'); n = spoken.length; wheelClick(); tick();
+assert.ok(!/App logins not/.test(spokenSince(n)), 'does not talk over the introduction');
+tick(10000);
+assert.match(spokenSince(n), /App logins not accepted/);
+assert.equal(lastWrite('dir_stats').split('|')[1], '600000');
+turnTo('About');
+assert.equal(last(), 'About: Club station, Newington, CT');
+turnTo('App logins');
+assert.equal(last(), 'App logins: not accepted');
+server.stats[600000] = '1';
+wheelClick(); tick(10000);
+assert.equal(last(), 'App logins allowed');
+/* leaving the card first: nothing said about it */
+server.stats[600000] = '0';
+wheelClick(); tick(100); cc(BACK);
+n = spoken.length;
+tick(10000);
+assert.ok(!/App logins/.test(spokenSince(n)));
+wheelClick(); tick(10000);
+turnTo('Connect'); wheelClick();
+assert.equal(lastWrite('connect'), '600000');
+assert.equal(dsp.link, 0);
+
+/* search by call sign, number and place */
+startAt({ callsign: 'N0CALL' });
+cc(TRACK1); openItem('Search');
+assert.match(last(), /^Search\./);
+press(KEY.done);
+assert.equal(last(), 'Type at least 2 characters');
+typePads('qqq');
+press(KEY.done);
+assert.equal(last(), 'Nothing found');
+for (let i = 0; i < 3; i++) cc(DEL);
+typePads('w1aw');
+n = spoken.length;
+press(KEY.done); tick();
+assert.match(spokenSince(n), /2 nodes\. node 6 0 0 0 0 0, W 1 A W: Club station, Newington, CT/,
+    'the exact call sign comes first');
+turn(1);
+assert.match(last(), /^node 6 0 0 0 0 1, K W 1 A W X/);
+turnTo('Search again'); wheelClick();
+typePads('newington club');
+press(KEY.done);
+assert.match(last(), /^1 node\. node 6 0 0 0 0 0/);
+turnTo('Search again'); wheelClick();
+typePads('5063');
+press(KEY.done);
+assert.match(last(), /^2 nodes\. node 5 0 6 3 1 6/);
+cc(BACK);
+assert.equal(last(), 'Search', 'searching again replaces the old results');
+
+/* the wheel types too, and Back cancels */
+openItem('Search');
+turn(1);
+assert.equal(last(), 'a');
+turn(1); wheelClick(); wheelClick();
+assert.equal(last(), 'b');
+for (let i = 0; i < 90; i++) turn(1);
+assert.equal(last(), 'capitals off');
+turn(-1); assert.equal(last(), 'delete');
+wheelClick();
+assert.equal(last(), 'deleted b');
+cc(SHIFT); cc(SHIFT, 0);
+assert.equal(last(), 'capitals');
+cc(BACK);
+assert.match(last(), /^Cancelled\. Search$/);
+assert.equal(leds[75], 0);
+
+/* account: call sign */
+startAt({ favorites: '2000' }, { password: false });
+goto(8); click(); tick();
+assert.match(last(), /^Account\. Call sign: not set/);
+click();
+typePads('n0', true);
+press(KEY.done);
+assert.match(last(), /at least 3/);
+for (let i = 0; i < 2; i++) cc(DEL);
+typePads('n0call', true);
+n = spoken.length;
+press(KEY.done); tick();
+assert.equal(configNow().callsign, 'N0CALL');
+assert.equal(configNow().favorites, '2000');
+assert.match(spokenSince(n), /Call sign saved, N 0 C A L L/);
+
+/* password: every key spoken with its case, never the whole thing */
+turnTo('Password');
+assert.equal(last(), 'Password: Not set');
+wheelClick();
+assert.match(last(), /^AllStarLink password\./);
+n = spoken.length;
+typePads('aB3');
+assert.equal(spokenSince(n), 'a | capitals | capital B | numbers and symbols | 3 | ' +
+    'more symbols | letters | lower case');
+cc(DEL);
+assert.equal(last(), 'deleted 3');
+cc(LEFT);
+assert.equal(last(), 'cursor after a');
+cc(RIGHT);
+assert.equal(last(), 'cursor at end, after capital B');
+screen.length = 0;
+tick();
+assert.ok(screen.includes('**_'), screen.join('/'));
+assert.ok(!screen.join('').includes('aB'));
+n = spoken.length;
+press(KEY.done); tick();
+assert.equal(files[PASSWORD], 'aB');
+assert.match(spokenSince(n), /Password saved/);
+assert.ok(!spoken.some((t) => t.includes('aB')), 'never read back');
+assert.ok(!Object.entries(files).some(([k, v]) => k !== PASSWORD && String(v).includes('aB')));
+/* nothing typed: unchanged */
+turnTo('Password'); wheelClick();
+writes.length = 0;
+press(KEY.done);
+assert.equal(last(), 'Password unchanged');
+assert.equal(lastWrite('save_password'), undefined);
+
+/* with Schwung's debug log on, speaking a password records it: warn first */
+startAt({ callsign: 'N0CALL' }, { log: true });
+goto(8); click(); turnTo('Password'); wheelClick();
+assert.match(last(), /^Warning\..*including each password character.*Done$/);
+wheelClick(); /* the first choice backs out */
+assert.equal(last(), 'Password: Saved');
+wheelClick(); turn(1); wheelClick();
+assert.match(last(), /^AllStarLink password\./);
+cc(BACK);
+assert.match(last(), /^Cancelled\. Password: Saved/);
+
+/* a save that fails is reported, and the screen follows the file again */
+startAt({ callsign: 'N0CALL' });
+server.saveResult = 6;
+n = spoken.length;
+goto(2); cc(COPY);
+startAt({ callsign: 'N0CALL', favorites: '2000' });
+server.saveResult = 6;
+n = spoken.length;
+cc(TRACK1); openItem('Favorites'); wheelClick(); turnTo('Favorite'); wheelClick(); tick();
+assert.match(spokenSince(n), /Could not save settings/);
+now += 2000; tick();
+turnTo('Favorite');
+assert.equal(last(), 'Favorite: Yes');
+/* a lost write is sent again */
+server.saveResult = 1;
+autoAck = false;
+writes.length = 0;
+wheelClick();
+const firstSave = lastWrite('save_config');
+writes.length = 0;
+tick(1100);
+assert.equal(lastWrite('save_config'), firstSave);
+autoAck = true;
+tick(1100); tick();
+assert.equal(configNow().favorites, '');
+/* a damaged settings file is never overwritten */
+startAt({ callsign: 'N0CALL' });
+files[CONFIG] = '{"callsign":';
+now += 2000; tick();
+writes.length = 0;
+cc(COPY);
+assert.equal(last(), 'No node to add');
+files[SETTINGS] = JSON.stringify({ node: '2000', dbChecked: now });
+globalThis.init(); tick();
+cc(COPY);
+assert.match(last(), /damaged/);
+assert.equal(lastWrite('save_config'), undefined);
+assert.equal(files[CONFIG], '{"callsign":');
+
+/* the directory can be updated by hand */
+startAt({ callsign: 'N0CALL' });
+goto(8); click(); turnTo('Node directory');
+assert.equal(last(), 'Node directory: 6 nodes. Click to update');
+n = spoken.length;
+wheelClick(); tick();
+assert.match(spokenSince(n), /Downloading the node directory \| The directory is up to date/);
+server.directory = NODES + '700000|K9XYZ|New|Here\n';
+n = spoken.length;
+wheelClick(); tick();
+assert.match(spokenSince(n), /Directory updated, 7 nodes/);
+server.directory = null;
+n = spoken.length;
+wheelClick(); tick();
+assert.match(spokenSince(n), /download failed/);
+
+/* opening the keyboard ends a latched transmission */
+startAt({ callsign: 'N0CALL' });
+Object.assign(dsp, { link: 4, ready: 1, node: '2000', codec: 'ulaw', ev: 1 });
+tick();
+play(true); play(false);
+assert.ok(keyed() > 0, 'latched');
+cc(TRACK1); goto(2); click(); /* Enter node; menus are silent while keyed */
+assert.equal(keyed(), 0, 'not on the air while typing');
+cc(BACK);
+tick();
+assert.equal(keyed(), 0, 'and the latch is forgotten');
+
+/* parking from the keyboard puts it away */
+cc(TRACK1); openItem('Enter node');
+globalThis.overtakeParked = true;
+tick();
+globalThis.overtakeParked = false;
+globalThis.onResume();
+assert.match(last(), /Movestar resumed/);
+
+/* nothing anywhere reads out "undefined" */
+assert.ok(!spoken.some((t) => /undefined|NaN|null|\[object/.test(t)));
 console.log('ok');

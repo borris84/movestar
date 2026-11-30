@@ -31,7 +31,8 @@ for f in third_party/g722/*.c; do
   gcc -O2 -w -Ithird_party/g722 -c $f -o $O/$(basename $f .c).o
 done
 SRC=""
-for n in plugin engine ptt cue iax2 md5 ulaw jitter limiter resample resolve choice codec adpcm; do
+for n in plugin engine ptt cue iax2 md5 ulaw jitter limiter resample resolve choice codec adpcm \\
+    store appauth json childproc; do
   SRC="$SRC src/dsp/$n.c"
 done
 gcc -std=gnu11 -O2 -g -Wall -Wextra -Werror -Isrc/dsp -isystem third_party/g722 \\
@@ -435,6 +436,17 @@ def run_tests(ip):
               f"tone {level:.0f} of {total:.0f}")
     else:
         check("heard the node's audio", False, "silence")
+
+    print("connecting again while connected (a step button)")
+    before = link_channel()
+    c.cmd("connect 1999")
+    s = c.until(lambda s: s.get("link") != "4", 3)
+    s = c.until(lambda s: s.get("ready") == "1", 30)
+    check("the new call becomes ready", s.get("ready") == "1", s.get("msg"))
+    channels = [line.split("!")[0] for line in ast("core show channels concise").splitlines()
+                if line.startswith("IAX2/")]
+    check("the old call is gone", len(channels) == 1 and channels[0] != before,
+          f"{before} then {channels}")
 
     print("keepalive and disconnect")
     s = c.cmd("run 25000")

@@ -6,10 +6,16 @@
  *
  * The host keeps calling tick() after the tool is parked in the background and
  * sets globalThis.overtakeParked while it does (drawing calls are no-ops then).
+ *
+ * The files in src/ui are joined in name order into one ui.js when building.
+ * Schwung reloads ui.js on every launch but would keep serving stale copies of
+ * modules it imported.
  */
 
 import { MoveBack, MoveMainButton, MoveMainKnob, MovePlay, MoveDelete, MoveShift, MovePad1,
-    Black, DarkGrey, Red, Green, WhiteLedOff, WhiteLedDim, WhiteLedBright }
+    MoveRow1, MoveCopy, MoveLeft, MoveRight, MoveStep1,
+    Black, DarkGrey, LightGrey, White, Red, Green, Blue, Purple, AzureBlue,
+    WhiteLedOff, WhiteLedDim, WhiteLedBright }
     from '/data/UserData/schwung/shared/constants.mjs';
 import { decodeDelta, setLED, setButtonLED }
     from '/data/UserData/schwung/shared/input_filter.mjs';
@@ -21,10 +27,16 @@ const MODULE_DIR = '/data/UserData/schwung/modules/tools/movestar';
 const STATE_DIR = MODULE_DIR + '/state';
 const SETTINGS_PATH = STATE_DIR + '/ui-settings.json';
 const CONFIG_PATH = MODULE_DIR + '/config.json';
+const PASSWORD_PATH = MODULE_DIR + '/secrets/password.txt';
+const RECENTS_PATH = STATE_DIR + '/recents.json';
+const DIRECTORY_PATH = STATE_DIR + '/nodedb.txt';
+const STATS_PATH = STATE_DIR + '/stats.json';
+const DEBUG_LOG_FLAG = '/data/UserData/schwung/debug_log_on';
 
 const PTT_PADS = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => MovePad1 + i); /* bottom row */
 const HOST_STATE_REFRESH_MS = 200; /* the DSP unkeys if it hears nothing for 1.5 s */
 const STATUS_POLL_MS = 100;
+const BOOK_REFRESH_MS = 1000; /* Schwung Manager may change config.json */
 
 /* Values of status.link and status.tx */
 const LINK_IDLE = 0, LINK_PREPARING = 1, LINK_UP = 4;
@@ -49,13 +61,9 @@ const CODECS = {
 };
 const DEFAULT_ORDER = Object.keys(CODECS);
 
-let view = 'home';
-let selected = 0;
-let homeSelected = 0;
 let shiftHeld = false;
 let status = {};
 let settings = {};
-let favorites = [];
 let needsRedraw = true;
 /* Settings the DSP needs, by revision; resent until it reports the same one. */
 let configRevision = 1;
@@ -69,6 +77,7 @@ let nextKeyId = 1;
 let lastHostState = '';
 let lastHostStateAt = 0;
 let lastPollAt = 0;
+let lastBookAt = 0;
 let seen = null;        /* last status values acted upon */
 let waiting = [];       /* announcements held back while transmitting */
 
@@ -77,14 +86,39 @@ function speakDigits(text) {
     return String(text).split('').join(' ');
 }
 
+/* Call signs are read letter by letter; anything else in that field as words. */
+function spellCall(call) {
+    const looksLikeOne = /^[A-Za-z0-9\/-]{3,10}$/.test(call) && /\d/.test(call) &&
+        /[A-Za-z]/.test(call);
+    if (!looksLikeOne) return call;
+    return call.toUpperCase().split('').map((c) =>
+        c === '/' ? 'slash' : c === '-' ? 'dash' : c).join(' ');
+}
+
 function labelFor(node) {
     const f = favorites.filter((x) => x.node === node)[0];
     return f ? f.label : '';
 }
 
+function callOf(node) {
+    const found = directoryFind(node);
+    return found ? found.call : '';
+}
+
+/* For the screen: "506316 N0CALL". */
+function nodeText(node) {
+    const call = callOf(node);
+    return call ? node + ' ' + call : node;
+}
+
+/* For speech: digits one by one, then the call sign and the favorite's name. */
 function speakNode(node) {
+    const parts = ['node ' + speakDigits(node)];
+    const call = callOf(node);
+    if (call) parts.push(spellCall(call));
     const label = labelFor(node);
-    return 'node ' + speakDigits(node) + (label ? ', ' + label : '');
+    if (label && label.toUpperCase() !== call.toUpperCase()) parts.push(label);
+    return parts.join(', ');
 }
 
 function num(key) {
@@ -100,7 +134,13 @@ function onAir() {
     return keyId !== 0 || num('tx') !== TX_IDLE;
 }
 
+/* The speech engine drops what it is saying when told something new, and does
+ * not say when it has finished, so the length of a message is estimated. */
+const SPEECH_START_MS = 500, SPEECH_MS_PER_CHARACTER = 75;
+let speechUntil = 0;
+
 function speakNow(text) {
+    speechUntil = Date.now() + SPEECH_START_MS + text.length * SPEECH_MS_PER_CHARACTER;
     if (globalThis.overtakeParked) {
         /* announce() is silent while parked */
         if (typeof host_send_screenreader === 'function') host_send_screenreader(text);
@@ -206,11 +246,18 @@ function pttRelease(source, note) {
 
 function connect() {
     if (!settings.node) {
-        sayNav('No node set. Add favorites in Schwung Manager');
+        sayNav('No node set. Choose Quick connect');
         return;
     }
     releaseAll();
     send('connect', settings.node);
+}
+
+function connectTo(node) {
+    settings.node = node;
+    saveSettings();
+    goHomeQuiet();
+    connect();
 }
 
 function disconnect() {
@@ -222,7 +269,7 @@ function disconnect() {
     send('disconnect', 1);
 }
 
-/* ---- settings and favorites ----------------------------------------------- */
+/* ---- settings ------------------------------------------------------------- */
 
 function readJson(path) {
     try {
@@ -234,18 +281,7 @@ function readJson(path) {
     }
 }
 
-/* One "node | label" per line; the label is optional. */
-function parseFavorites(text) {
-    const out = [];
-    String(text || '').split('\n').forEach((line) => {
-        const m = /^\s*([1-9]\d{3,6})(?:\s*\|?\s*(.*?))?\s*$/.exec(line);
-        if (m && !out.some((f) => f.node === m[1])) out.push({ node: m[1], label: m[2] || '' });
-    });
-    return out;
-}
-
 function loadSettings() {
-    favorites = parseFavorites(readJson(CONFIG_PATH).favorites);
     const stored = readJson(SETTINGS_PATH);
     const whole = (v, max, fallback) =>
         Number.isInteger(v) && v >= 0 && v <= max ? v : fallback;
@@ -266,7 +302,9 @@ function loadSettings() {
         keySound: whole(stored.keySound, 2, 0),
         keyLevel: whole(stored.keyLevel, LEVELS.length - 1, 2),
         endSound: whole(stored.endSound, 2, 0),
-        endLevel: whole(stored.endLevel, LEVELS.length - 1, 2)
+        endLevel: whole(stored.endLevel, LEVELS.length - 1, 2),
+        /* when the node directory was last checked */
+        dbChecked: whole(stored.dbChecked, Number.MAX_SAFE_INTEGER, 0)
     };
     if (!settings.node && favorites.length) settings.node = favorites[0].node;
 }
@@ -297,7 +335,7 @@ function saveSettings() {
 }
 
 function nextNode() {
-    favorites = parseFavorites(readJson(CONFIG_PATH).favorites);
+    refreshBook();
     const nodes = favorites.map((f) => f.node);
     if (settings.node && nodes.indexOf(settings.node) < 0) nodes.push(settings.node);
     if (!nodes.length) return;
@@ -336,6 +374,8 @@ function pollStatus() {
 
     /* the DSP may still be loading, or a write may have been lost */
     if (num('cfg') !== configRevision) send('config', configString());
+    else autoUpdateDirectory();
+    checkRequests();
     if (!seen) {
         seen = { ev: num('ev'), ready: num('ready'), rel: num('rel'), link: num('link') };
         return;
@@ -363,334 +403,9 @@ function pollStatus() {
     if (num('ready') !== seen.ready) {
         seen.ready = num('ready');
         if (seen.ready) {
+            addRecent(status.node);
             say('Connected to ' + speakNode(status.node) + ', ' +
                 codecName(status.codec, true));
         }
     }
 }
-
-/* ---- screen, speech and LEDs ---------------------------------------------- */
-
-/* A menu item whose click steps through a list of choices. */
-function cycle(label, key, names, spokenNames) {
-    return {
-        label: () => label,
-        value: () => names[settings[key]],
-        spoken: () => (spokenNames || names)[settings[key]],
-        click: () => {
-            settings[key] = (settings[key] + 1) % names.length;
-            reconfigure();
-        }
-    };
-}
-
-function submenu(label, name, intro) {
-    return {
-        label: () => label,
-        value: () => '>',
-        spoken: () => '',
-        click: () => {
-            homeSelected = selected;
-            view = name;
-            selected = 0;
-            sayNav(intro + ' ' + describe(items()[0]));
-        },
-        silent: true
-    };
-}
-
-function done() {
-    return { label: () => 'Done', value: () => '', click: () => goHome(), silent: true };
-}
-
-function goHome() {
-    view = 'home';
-    selected = homeSelected;
-    needsRedraw = true;
-    sayNav(describe(items()[selected]));
-}
-
-const HOME = [
-    {
-        label: () => 'Status',
-        value: () => statusText(),
-        spoken: () => statusText() +
-            (num('ready') ? ', ' + codecName(status.codec, true) : '') +
-            (num('link') === LINK_IDLE || !status.node ? '' : ', ' + speakNode(status.node)),
-        click: () => {}
-    },
-    {
-        label: () => 'Node',
-        value: () => settings.node || 'None',
-        spoken: () => settings.node ? speakDigits(settings.node) +
-            (labelFor(settings.node) ? ', ' + labelFor(settings.node) : '')
-            : 'none. Add favorites in Schwung Manager',
-        click: () => nextNode()
-    },
-    {
-        label: () => num('link') === LINK_IDLE ? 'Connect' : 'Disconnect',
-        value: () => '',
-        click: () => num('link') === LINK_IDLE ? connect() : disconnect(),
-        silent: true
-    },
-    {
-        label: () => 'Play PTT',
-        value: () => PLAY_MODES[settings.play],
-        click: () => {
-            releaseAll();
-            settings.play = (settings.play + 1) % PLAY_MODES.length;
-            saveSettings();
-        }
-    },
-    {
-        label: () => 'Pad PTT',
-        value: () => PAD_MODES[settings.pad],
-        click: () => {
-            releaseAll();
-            settings.pad = (settings.pad + 1) % PAD_MODES.length;
-            saveSettings();
-        }
-    },
-    submenu('Codecs', 'codecs',
-        'Codecs. Click turns one on or off. Hold Shift and turn to change priority.'),
-    submenu('Sounds', 'sounds', 'Sounds.'),
-    {
-        label: () => 'Bkgd duck',
-        spokenLabel: 'Background duck',
-        value: () => settings.duck ? '-12 dB' : '0 dB',
-        spoken: () => settings.duck ? 'minus 12 decibels' : '0 decibels',
-        click: () => {
-            settings.duck = settings.duck ? 0 : 1;
-            reconfigure();
-        }
-    },
-    {
-        label: () => 'Background',
-        spokenLabel: 'Run in background',
-        value: () => '',
-        click: () => park(),
-        silent: true
-    }
-];
-
-const NEXT_TIME = ' Applies at the next connection';
-
-function codecItem(index) {
-    const key = () => settings.codecs[index];
-    return {
-        label: () => (index + 1) + ' ' + codecName(key()),
-        spokenLabel: null,
-        value: () => enabled(key()) ? 'On' : 'Off',
-        spoken: () => (enabled(key()) ? 'On' : 'Off') + ', priority ' + (index + 1) +
-            ' of ' + settings.codecs.length,
-        name: () => codecName(key(), true),
-        movable: true,
-        click: () => {
-            const codec = key();
-            if (!enabled(codec)) {
-                settings.off.splice(settings.off.indexOf(codec), 1);
-            } else if (settings.codecs.filter(enabled).length > 1) {
-                settings.off.push(codec);
-            } else {
-                sayNav('At least one codec must stay on');
-                return;
-            }
-            reconfigure();
-            sayNav(codecName(codec, true) + ' ' + (enabled(codec) ? 'On' : 'Off') +
-                (num('link') === LINK_IDLE ? '' : '.' + NEXT_TIME));
-        },
-        silent: true
-    };
-}
-
-const CODEC_VIEW = DEFAULT_ORDER.map((c, i) => codecItem(i)).concat([
-    {
-        label: () => 'Default order',
-        value: () => '',
-        click: () => {
-            settings.codecs = DEFAULT_ORDER.slice();
-            settings.off = [];
-            reconfigure();
-            sayNav('Default order, all codecs on');
-        },
-        silent: true
-    },
-    done()
-]);
-
-function moveCodec(step) {
-    const to = selected + step;
-    if (to < 0 || to >= settings.codecs.length) return;
-    const c = settings.codecs;
-    const moved = c[selected];
-    c[selected] = c[to];
-    c[to] = moved;
-    selected = to;
-    reconfigure();
-    sayNav(codecName(moved, true) + ', priority ' + (to + 1));
-}
-
-const SOUND_VIEW = [
-    cycle('Key sound', 'keySound', KEY_SOUNDS),
-    cycle('Key level', 'keyLevel', LEVELS.map((v) => v + ' dB'),
-        LEVELS.map((v) => 'minus ' + (-v) + ' decibels')),
-    cycle('End sound', 'endSound', END_SOUNDS),
-    cycle('End level', 'endLevel', LEVELS.map((v) => v + ' dB'),
-        LEVELS.map((v) => 'minus ' + (-v) + ' decibels')),
-    done()
-];
-
-function items() {
-    return view === 'codecs' ? CODEC_VIEW : view === 'sounds' ? SOUND_VIEW : HOME;
-}
-
-function describe(item) {
-    const value = (item.spoken || item.value)();
-    const label = item.name ? item.name() : item.spokenLabel || item.label();
-    return value ? label + ': ' + value : label;
-}
-
-function park() {
-    if (typeof host_suspend_overtake !== 'function') {
-        sayNav('Background is not available on this version of Schwung');
-        return;
-    }
-    releaseAll();
-    speakNow('Movestar in background');
-    host_suspend_overtake();
-}
-
-function updateLeds(force) {
-    const tx = num('tx') !== TX_IDLE;
-    const ready = !!num('ready');
-    const pad = tx ? Red : num('rx') ? Green : ready ? DarkGrey : Black;
-    PTT_PADS.forEach((note) => setLED(note, pad, force));
-    setButtonLED(MovePlay, tx ? WhiteLedBright : ready ? WhiteLedDim : WhiteLedOff, force);
-    setButtonLED(MoveDelete, num('link') !== LINK_IDLE ? WhiteLedDim : WhiteLedOff, force);
-}
-
-function draw() {
-    clear_screen();
-    const title = view === 'codecs' ? 'Codecs' : view === 'sounds' ? 'Sounds' : 'Movestar';
-    drawMenuHeader(title, num('tx') !== TX_IDLE ? 'TX' : num('rx') ? 'RX'
-        : num('ready') ? codecName(status.codec) : '');
-    drawMenuList({
-        items: items(),
-        selectedIndex: selected,
-        getLabel: (item) => item.label(),
-        getValue: (item) => item.value(),
-        valueAlignRight: true,
-        prioritizeSelectedValue: true,
-        announce: false
-    });
-    drawMenuFooter(view === 'codecs' ? ['Shift+Jog: move', 'Back: done']
-        : view === 'sounds' ? ['Click: change', 'Back: done'] : ['Del: disc', 'Back: bkgd']);
-    host_flush_display();
-    needsRedraw = false;
-}
-
-/* ---- host callbacks ------------------------------------------------------- */
-
-globalThis.init = function () {
-    view = 'home';
-    selected = 0;
-    homeSelected = 0;
-    shiftHeld = false;
-    status = {};
-    seen = null;
-    waiting = [];
-    latched = { play: false, pad: false };
-    held = { play: false, pads: {} };
-    keyId = 0;
-    nextKeyId = (Date.now() % 0x3ffffff0) + 1;
-    lastHostState = '';
-    loadSettings();
-    configRevision = (Date.now() % 1000000000) + 1; /* never what a new DSP reports */
-    needsRedraw = true;
-    refreshHostState();
-    updateLeds(true);
-    speakNow('Movestar. ' + (settings.node ? speakNode(settings.node)
-        : 'No node set. Add favorites in Schwung Manager'));
-};
-
-globalThis.onResume = function () {
-    favorites = parseFavorites(readJson(CONFIG_PATH).favorites);
-    lastHostState = '';
-    needsRedraw = true;
-    updateLeds(true);
-    shiftHeld = false;
-    sayNav('Movestar resumed. ' + describe(HOME[0]));
-};
-
-globalThis.tick = function () {
-    /* The controls are out of reach in the background: never stay keyed. */
-    if (globalThis.overtakeParked && wantsKey()) {
-        releaseAll();
-        return;
-    }
-
-    /* At most one param write per tick. */
-    refreshHostState();
-
-    const now = Date.now();
-    if (now - lastPollAt >= STATUS_POLL_MS) {
-        lastPollAt = now;
-        pollStatus();
-    }
-    if (waiting.length && !onAir()) speakNow(waiting.splice(0).join('. '));
-    if (!globalThis.overtakeParked) {
-        updateLeds(false);
-        if (needsRedraw) draw();
-    }
-};
-
-globalThis.onMidiMessageInternal = function (data) {
-    if (!data) return;
-    const type = data[0] & 0xF0;
-
-    if (type === 0x90 || type === 0x80) {
-        const note = data[1];
-        if (PTT_PADS.indexOf(note) < 0) return;
-        if (type === 0x90 && data[2] > 0) pttPress('pad', note);
-        else pttRelease('pad', note);
-        return;
-    }
-    if (type !== 0xB0) return;
-    const cc = data[1];
-    const value = data[2];
-
-    if (cc === MoveShift) {
-        shiftHeld = value > 0;
-    } else if (cc === MovePlay) {
-        if (value > 0) pttPress('play');
-        else pttRelease('play');
-    } else if (cc === MoveDelete) {
-        if (value > 0) disconnect();
-    } else if (cc === MoveMainKnob) {
-        const delta = decodeDelta(value);
-        if (!delta) return;
-        const step = delta > 0 ? 1 : -1;
-        if (shiftHeld && items()[selected].movable) {
-            moveCodec(step);
-            needsRedraw = true;
-            return;
-        }
-        const next = Math.max(0, Math.min(items().length - 1, selected + step));
-        if (next !== selected) {
-            selected = next;
-            sayNav(describe(items()[selected]));
-            needsRedraw = true;
-        }
-    } else if (cc === MoveMainButton && value > 0) {
-        const item = items()[selected];
-        item.click();
-        if (!item.silent) sayNav(describe(item));
-        needsRedraw = true;
-    } else if (cc === MoveBack && value > 0) {
-        /* Shift+Back is taken by the host: full exit. */
-        if (view !== 'home') goHome();
-        else park();
-    }
-};
-
-globalThis.onMidiMessageExternal = function () {};

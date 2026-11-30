@@ -4,14 +4,16 @@
     {
       "title": "Getting started",
       "lines": [
-        "In Schwung Manager",
-        "set your call sign,",
-        "AllStarLink portal",
-        "password and your",
-        "favorite nodes.",
+        "Open Account and",
+        "enter your call sign",
+        "and AllStarLink",
+        "portal password.",
+        "Schwung Manager can",
+        "set them too.",
         "",
-        "Pick a node, then",
-        "choose Connect."
+        "Press the top track",
+        "button for Quick",
+        "connect."
       ]
     },
     {
@@ -19,13 +21,92 @@
       "lines": [
         "Jog: choose item",
         "Click: change or",
-        " run it",
+        "run it",
         "Play: talk",
         "Bottom pads: talk",
         "Delete: disconnect",
-        "Back: run in",
-        " background",
+        "Top track button:",
+        "Quick connect",
+        "Steps: saved nodes",
+        "Copy: add favorite",
+        "Back: previous menu,",
+        "or from the first",
+        "menu, background",
         "Shift+Back: quit"
+      ]
+    },
+    {
+      "title": "Quick connect",
+      "lines": [
+        "Recent, Favorites,",
+        "Enter node or Search.",
+        "",
+        "Choose a node to see",
+        "its card: Connect,",
+        "where it is, whether",
+        "it takes app logins,",
+        "and Favorite.",
+        "",
+        "In Favorites, hold",
+        "Shift and turn to",
+        "reorder."
+      ]
+    },
+    {
+      "title": "Step buttons",
+      "lines": [
+        "Press to connect to",
+        "the node saved there.",
+        "",
+        "Hold Shift and press",
+        "to save the node you",
+        "are looking at, or",
+        "the connected one.",
+        "Again to clear it."
+      ]
+    },
+    {
+      "title": "Searching",
+      "lines": [
+        "Type part of a call",
+        "sign, a node number",
+        "or a place. All words",
+        "must match.",
+        "",
+        "The node list updates",
+        "once a day, or from",
+        "Account."
+      ]
+    },
+    {
+      "title": "Typing",
+      "lines": [
+        "Pads type. Each key",
+        "is spoken.",
+        "",
+        "Bottom row, right:",
+        "capitals, page,",
+        "space, delete, done.",
+        "",
+        "Wheel picks any key;",
+        "click enters it.",
+        "Arrows move.",
+        "Delete erases.",
+        "Back cancels.",
+        "",
+        "Numbers use a keypad",
+        "on the left pads."
+      ]
+    },
+    {
+      "title": "Passwords",
+      "lines": [
+        "Each character is",
+        "spoken. If Schwung",
+        "debug logging is on,",
+        "the log records what",
+        "is spoken, so you are",
+        "warned first."
       ]
     },
     {

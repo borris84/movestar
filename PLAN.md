@@ -4,7 +4,8 @@ An AllStarLink client for Ableton Move, built as a Schwung **tool** module that
 keeps running in the background.
 
 Status 2026-11-29: Phases 0, 1 and 2 are complete, except that Opus has not been
-tried against a node; see `docs/PHASE2-RESULTS.md`. Everything still marked
+tried against a node; see `docs/PHASE2-RESULTS.md`. Phase 3 passed live testing
+(`docs/PHASE3-RESULTS.md`). Everything still marked
 **[VERIFY]** needs a hardware or live-network test before code depends on it.
 
 ---
@@ -366,11 +367,15 @@ f / gain / Q, compressor parameters, and so on).
   dedicated pad cycles to the digits + symbols page (passwords need symbols).
   The jog wheel also scrolls the full character set, as an alternative to
   the pads.
-- Delete = backspace, ◀ ▶ = cursor, jog click = done, Back = cancel.
+- Delete = backspace, ◀ ▶ = cursor, Back = cancel. The click enters the
+  character the wheel picked; "Done" is where the wheel rests, so after typing on
+  pads a click finishes.
 - Every character is spoken as it's typed, **password fields included**.
   Deleting a character speaks what was removed ("deleted W"), and so does
   moving the cursor ("cursor after A").
-- Node DB autocomplete: typing a callsign offers its nodes.
+- Autocomplete is dropped for now; Search finds a call sign's nodes.
+- Schwung logs spoken text when debug logging is on, so password entry warns
+  first.
 
 ### 5.2 Favorites
 Stored in `config.json` as a `favorites` textarea, one `node | label` line
@@ -517,7 +522,7 @@ copied in. The asl-client-examples are a protocol reference only.
 | **0 Spikes (done)** | Tool skeleton with audio_in→audio_out passthrough. Background behavior + suspend detection (§8). Feedback-protection gate doesn't mute us. TLS POST from dsp.so. SRV lookup on device. Measure L/R mic levels (internal mic and line-in) to set the compensation trim. | Mic audible through the module while suspended; token fetched on device |
 | **1 Link (done)** | IAX2 engine + App Auth + μ-law, fixed node, hold-Play PTT, minimal Home screen | Receive from 506316; two-way audio confirmed through 506318 or another node someone can listen on |
 | **2 Audio core (done; Opus untested on a node)** | 48k engine, resamplers, decimators, non-defeatable limiter, jitter buffer, cue tones, all codecs + priority | Filter/limiter tests pass; negotiate each codec on a test node |
-| **3 Navigation** | Quick Connect, favorites (on-device + config.json), node DB + search, recents, step speed-dials, text entry, account entry | Connect to any node without a computer |
+| **3 Navigation (done)** | Quick Connect, favorites (on-device + config.json), node DB + search, recents, step speed-dials, text entry, account entry | Connect to any node without a computer |
 | **4 Views** | Connected Nodes (`L`), Stats, talker display, DTMF page, Undo/Mute/Sample | — |
 | **5 Processing** | Gain/EQ/comp on both paths, RNNoise both, AGC incoming, sidetone + gating, duck-on-speaker | CPU within budget |
 | **6 Recording** | 3 modes, sources, Capture buffer, Loop replay | Files import into a Move set |

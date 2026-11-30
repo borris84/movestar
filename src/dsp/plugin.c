@@ -6,6 +6,7 @@
 #include "engine.h"
 #include "plugin_api_v1.h"
 #include "ptt.h"
+#include "store.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -23,6 +24,7 @@ enum { END_BEEP = 0, END_CHIRP, END_OFF, END_STYLES };
 
 typedef struct {
     mv_engine_t *engine;
+    mv_store_t *store;
 
     /* from set_param */
     atomic_int parked, duck;
@@ -62,9 +64,12 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     atomic_store(&m->key_db, -20);
     atomic_store(&m->end_db, -20);
     atomic_store(&m->host_state_age, UI_STALL_FRAMES + 1);
-    m->engine = mv_engine_create(module_dir ? module_dir : ".", mv_log);
-    if (!m->engine) {
+    const char *dir = module_dir ? module_dir : ".";
+    m->engine = mv_engine_create(dir, mv_log);
+    m->store = m->engine ? mv_store_create(dir, NULL, mv_log) : NULL;
+    if (!m->store) {
         mv_log("could not start the engine");
+        mv_engine_destroy(m->engine);
         free(m);
         return NULL;
     }
@@ -76,6 +81,7 @@ static void destroy_instance(void *instance) {
     movestar_t *m = instance;
     if (!m) return;
     mv_engine_destroy(m->engine);
+    mv_store_destroy(m->store);
     mv_log("instance destroyed");
     free(m);
 }
@@ -109,6 +115,13 @@ static void configure(movestar_t *m, const char *val) {
     atomic_store(&m->config_rev, rev);
 }
 
+/* "id|argument": a download or a file write for the UI. */
+static void store_request(movestar_t *m, mv_store_kind_t kind, const char *val) {
+    char *end;
+    unsigned long id = strtoul(val, &end, 10);
+    if (id && *end == '|') mv_store_request(m->store, kind, (unsigned)id, end + 1);
+}
+
 /* Names "load", "unload" and "__ready" belong to Schwung; never use them. */
 static void set_param(void *instance, const char *key, const char *val) {
     movestar_t *m = instance;
@@ -128,6 +141,14 @@ static void set_param(void *instance, const char *key, const char *val) {
         mv_engine_disconnect(m->engine);
     } else if (strcmp(key, "config") == 0) {
         configure(m, val);
+    } else if (strcmp(key, "dir_update") == 0) {
+        store_request(m, MV_STORE_DIRECTORY, val);
+    } else if (strcmp(key, "dir_stats") == 0) {
+        store_request(m, MV_STORE_STATS, val);
+    } else if (strcmp(key, "save_config") == 0) {
+        store_request(m, MV_STORE_CONFIG, val);
+    } else if (strcmp(key, "save_password") == 0) {
+        store_request(m, MV_STORE_PASSWORD, val);
     }
 }
 
@@ -145,15 +166,25 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
             if (*p == ';' || *p == '=') *p = ' ';
         const mv_codec_info_t *codec =
             s.codec >= 0 ? mv_codec_info((mv_codec_id_t)s.codec) : NULL;
+        /* the last finished request of each kind, and how it went */
+        unsigned id[MV_STORE_KINDS];
+        mv_store_result_t result[MV_STORE_KINDS];
+        for (int k = 0; k < MV_STORE_KINDS; k++)
+            mv_store_status(m->store, (mv_store_kind_t)k, &id[k], &result[k]);
         n = snprintf(buf, (size_t)buf_len,
                      "link=%d;ready=%d;rx=%d;failed=%d;ev=%u;node=%s;msg=%s;codec=%s;buf=%d;"
-                     "tx=%d;txs=%u;rel=%u;why=%u;parked=%d;cfg=%u",
+                     "tx=%d;txs=%u;rel=%u;why=%u;parked=%d;cfg=%u;"
+                     "dbs=%u;dbr=%d;sts=%u;str=%d;cfs=%u;cfr=%d;pws=%u;pwr=%d",
                      (int)s.link, s.ready, s.rx, s.failed, s.event, s.node, s.message,
                      codec ? codec->key : "", s.buffer_ms,
                      atomic_load(&m->tx_state),
                      atomic_load(&m->tx_frames) / MV_PTT_RATE, atomic_load(&m->release_seq),
                      atomic_load(&m->release_why), atomic_load(&m->parked),
-                     atomic_load(&m->config_rev));
+                     atomic_load(&m->config_rev),
+                     id[MV_STORE_DIRECTORY], (int)result[MV_STORE_DIRECTORY],
+                     id[MV_STORE_STATS], (int)result[MV_STORE_STATS],
+                     id[MV_STORE_CONFIG], (int)result[MV_STORE_CONFIG],
+                     id[MV_STORE_PASSWORD], (int)result[MV_STORE_PASSWORD]);
     }
     return (n >= 0 && n < buf_len) ? n : -1;
 }

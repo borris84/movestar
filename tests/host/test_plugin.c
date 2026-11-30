@@ -73,6 +73,27 @@ int main(void) {
     CHECK(api->get_param(inst, "nope", small, sizeof(small)) == -1);
     CHECK(strcmp(field("link"), "0") == 0);
 
+    /* downloads and writes report back by id; here the module folder cannot
+     * be written to and there is no curl */
+    CHECK(strcmp(field("dbs"), "0") == 0);
+    set("dir_update", "7|");
+    wait_for("dbs", "7");
+    CHECK(strcmp(field("dbr"), "6") == 0);
+    set("save_config", "8|{\"callsign\":\"N0CALL\"}");
+    wait_for("cfs", "8");
+    CHECK(strcmp(field("cfr"), "6") == 0);
+    set("save_password", "9|x\ny");
+    wait_for("pws", "9");
+    CHECK(strcmp(field("pwr"), "5") == 0);
+    set("dir_stats", "10|not a node");
+    wait_for("sts", "10");
+    CHECK(strcmp(field("str"), "5") == 0);
+    set("dir_stats", "11");
+    set("dir_stats", "|506316");
+    set("dir_stats", "0|506316");
+    usleep(150000);
+    CHECK(strcmp(field("sts"), "10") == 0);
+
     /* keyed while not connected: silence out, no transmit, now or later */
     set("host_state", "0,1");
     CHECK(render_peak(100) == 0);

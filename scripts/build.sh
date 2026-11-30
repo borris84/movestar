@@ -42,14 +42,16 @@ printf '{ global: move_plugin_init_v2; local: *; };\n' > "$OBJ/exports.map"
   src/dsp/plugin.c src/dsp/engine.c src/dsp/dialer.c src/dsp/ptt.c src/dsp/cue.c \
   src/dsp/iax2.c src/dsp/md5.c src/dsp/ulaw.c src/dsp/jitter.c src/dsp/limiter.c \
   src/dsp/resample.c src/dsp/codec.c src/dsp/adpcm.c src/dsp/choice.c \
-  src/dsp/appauth.c src/dsp/childproc.c src/dsp/json.c src/dsp/resolve.c \
+  src/dsp/appauth.c src/dsp/childproc.c src/dsp/json.c src/dsp/resolve.c src/dsp/store.c \
   "$OBJ"/*.o "$OPUS/lib/libopus.a" \
   -Isrc/dsp -isystem third_party/g722 -isystem third_party/gsm/inc \
   -isystem "$OPUS/include/opus" -o "$OUT/dsp.so" -lpthread -lm -lresolv
 
 mkdir -p "$OUT/licenses"
 cp THIRD_PARTY_LICENSES.md third_party/gsm/COPYRIGHT "$OUT/licenses/"
-cp src/module.json src/settings-schema.json src/help.json src/ui.js "$OUT/"
+cp src/module.json src/settings-schema.json src/help.json "$OUT/"
+# One file: see src/ui/10-core.js.
+cat src/ui/*.js > "$OUT/ui.js"
 # Root certificates for verifying api.allstarlink.org.
 cp /etc/ssl/certs/ca-certificates.crt "$OUT/certs/cacert.pem"
 chmod +x "$OUT/dsp.so"
