@@ -6,6 +6,7 @@
 #include "childproc.h"
 #include "json.h"
 #include "resolve.h"
+#include "secret.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 #define IDLE_MS 50
+#define SEAL_EVERY 20 /* idle turns between looks at the password file: about 1 s */
 #define DIRECTORY_MIN_BYTES 100000
 #define DIRECTORY_MAX_BYTES "8000000"
 #define STATS_MAX_BYTES "2000000"
@@ -88,18 +90,62 @@ static mv_store_result_t save_config(mv_store_t *s, const char *json, size_t len
     return replace_file(path, json, len, 0644) ? MV_STORE_OK : MV_STORE_FAILED;
 }
 
+static void password_path(const mv_store_t *s, char *path, size_t cap) {
+    snprintf(path, cap, "%s/secrets/password.txt", s->module_dir);
+}
+
+/* Sealed if the device has what it takes, as typed if not. */
+static int write_password(mv_store_t *s, const char *password, size_t len) {
+    char path[640], sealed[MV_SEALED_LEN + 1];
+    password_path(s, path, sizeof(path));
+    if (mv_secret_seal(password, len, sealed))
+        return replace_file(path, sealed, MV_SEALED_LEN, 0600);
+    note(s, "password", "kept as typed, no hardware numbers to seal it with");
+    return replace_file(path, password, len, 0600);
+}
+
+/* The password file's text, or -1 if there is none that could be a password. */
+static long read_password_file(const char *path, char *out, size_t cap) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n;
+    do n = read(fd, out, cap);
+    while (n < 0 && errno == EINTR);
+    close(fd);
+    return n > 0 && (size_t)n < cap ? (long)n : -1;
+}
+
+/* Seal a password the settings page has written as typed. */
+static void seal_pending(mv_store_t *s) {
+    char path[640], now[MV_SECRET_FILE_MAX + 1], again[MV_SECRET_FILE_MAX + 1];
+    char sealed[MV_SEALED_LEN + 1];
+    password_path(s, path, sizeof(path));
+    long n = read_password_file(path, now, sizeof(now));
+    if (n < 0 || mv_secret_is_sealed(now, (size_t)n)) return;
+    size_t len = (size_t)n;
+    while (len && (now[len - 1] == '\n' || now[len - 1] == '\r')) len--;
+    if (mv_secret_seal(now, len, sealed)) {
+        /* not over a newer one that arrived while sealing */
+        if (read_password_file(path, again, sizeof(again)) == n &&
+            memcmp(now, again, (size_t)n) == 0)
+            note(s, "seal password",
+                 replace_file(path, sealed, MV_SEALED_LEN, 0600) ? "ok" : "failed");
+        mv_wipe(again, sizeof(again));
+    }
+    mv_wipe(now, sizeof(now));
+}
+
 static mv_store_result_t save_password(mv_store_t *s, const char *password, size_t len) {
     if (!len || len > MV_PASSWORD_MAX) return MV_STORE_REJECTED;
     for (size_t i = 0; i < len; i++)
         if ((unsigned char)password[i] < 0x20 || password[i] == 0x7f) return MV_STORE_REJECTED;
-    char dir[600], path[640];
+    char dir[600];
     snprintf(dir, sizeof(dir), "%s/secrets", s->module_dir);
     struct stat st;
     if (mkdir(dir, 0700) != 0 && errno != EEXIST) return MV_STORE_FAILED;
     if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return MV_STORE_FAILED;
     chmod(dir, 0700);
-    snprintf(path, sizeof(path), "%s/password.txt", dir);
-    return replace_file(path, password, len, 0600) ? MV_STORE_OK : MV_STORE_FAILED;
+    return write_password(s, password, len) ? MV_STORE_OK : MV_STORE_FAILED;
 }
 
 /* GET url into path, certificate verified. Returns the HTTP status, or 0.
@@ -246,12 +292,17 @@ static void *writer_main(void *arg) {
     mv_store_t *s = arg;
     thread_setup("movestar-save");
     char work[MV_STORE_ARG_MAX];
+    int turns = 0;
     for (;;) {
         /* read first: what was asked before quitting is still written */
         int running = atomic_load(&s->running);
         int worked = serve(s, MV_STORE_PASSWORD, work);
         worked |= serve(s, MV_STORE_CONFIG, work);
         if (!running) break;
+        if (turns-- <= 0) {
+            seal_pending(s);
+            turns = SEAL_EVERY;
+        }
         if (!worked) idle();
     }
     return NULL;

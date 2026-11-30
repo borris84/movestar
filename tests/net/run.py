@@ -41,7 +41,7 @@ for f in third_party/g722/*.c; do
 done
 SRC=""
 for n in plugin engine ptt cue iax2 md5 ulaw jitter limiter resample resolve choice codec adpcm \\
-    store appauth json childproc chain levels recorder; do
+    store secret appauth json childproc chain levels recorder; do
   SRC="$SRC src/dsp/$n.c"
 done
 gcc -std=gnu11 -O2 -g -Wall -Wextra -Werror -Isrc/dsp -isystem third_party/g722 \\

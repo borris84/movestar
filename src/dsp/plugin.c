@@ -4,23 +4,28 @@
  * allocation, no locks, no logging. All threads belong to the engine and are
  * made and joined in create_instance and destroy_instance. */
 #include "engine.h"
+#include "json.h"
 #include "levels.h"
 #include "plugin_api_v1.h"
 #include "ptt.h"
 #include "recorder.h"
 #include "store.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* The UI repeats its report about every 200 ms. Silence this long means it has
  * stalled or died, and a held or latched key must not stay on the air. */
 #define UI_STALL_FRAMES (MV_PTT_RATE * 3 / 2)
 /* the longest transmission that can be set, and the default: app_rpt's totime */
 #define TX_LIMIT_SECONDS ((int)(MV_PTT_TIMEOUT_FRAMES / MV_PTT_RATE))
+
+#define SESSION_LEN 32 /* hex digits */
 
 /* End-of-over sound styles, in the order the UI offers them. */
 enum { END_BEEP = 0, END_CHIRP, END_OFF, END_STYLES };
@@ -29,6 +34,13 @@ typedef struct {
     mv_engine_t *engine;
     mv_store_t *store;
     mv_recorder_t *recorder;
+    char session[SESSION_LEN + 1]; /* this launch's code, fixed at creation */
+    atomic_uint refused;           /* writes that did not carry it */
+
+    /* for the web page, private to get_param */
+    uint32_t web_signature;
+    unsigned web_rev;
+    char web_links[MV_LINKS_MAX];
 
     /* from set_param */
     atomic_int parked;
@@ -78,6 +90,17 @@ static void recordings_dir(const char *module_dir, char *out, size_t cap) {
         snprintf(out, cap, "%s/recordings", module_dir);
 }
 
+static int new_session(char out[SESSION_LEN + 1]) {
+    unsigned char raw[SESSION_LEN / 2];
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, raw, sizeof(raw));
+    close(fd);
+    if (n != (ssize_t)sizeof(raw)) return 0;
+    for (size_t i = 0; i < sizeof(raw); i++) snprintf(out + 2 * i, 3, "%02x", raw[i]);
+    return 1;
+}
+
 static void *create_instance(const char *module_dir, const char *json_defaults) {
     (void)json_defaults;
     movestar_t *m = calloc(1, sizeof(*m));
@@ -92,7 +115,7 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     atomic_store(&m->tx_limit, TX_LIMIT_SECONDS);
     atomic_store(&m->host_state_age, UI_STALL_FRAMES + 1);
     const char *dir = module_dir ? module_dir : ".";
-    m->engine = mv_engine_create(dir, mv_log);
+    m->engine = new_session(m->session) ? mv_engine_create(dir, mv_log) : NULL;
     m->store = m->engine ? mv_store_create(dir, NULL, mv_log) : NULL;
     char samples[512];
     recordings_dir(dir, samples, sizeof(samples));
@@ -193,10 +216,26 @@ static void store_request(movestar_t *m, mv_store_kind_t kind, const char *val) 
     if (id && *end == '|') mv_store_request(m->store, kind, (unsigned)id, end + 1);
 }
 
+/* What follows the session code and its space, or NULL. Every write must start
+ * with the code, which the on-device screen reads with get_param("session"):
+ * parameter writes can reach a tool from elsewhere, and these ones can connect,
+ * transmit and record. */
+static const char *admitted(const movestar_t *m, const char *val) {
+    if (strnlen(val, SESSION_LEN + 1) <= SESSION_LEN) return NULL;
+    unsigned differ = (unsigned)(val[SESSION_LEN] ^ ' ');
+    for (int i = 0; i < SESSION_LEN; i++) differ |= (unsigned)(val[i] ^ m->session[i]);
+    return differ ? NULL : val + SESSION_LEN + 1;
+}
+
 /* Names "load", "unload" and "__ready" belong to Schwung; never use them. */
 static void set_param(void *instance, const char *key, const char *val) {
     movestar_t *m = instance;
     if (!m || !key || !val) return;
+    val = admitted(m, val);
+    if (!val) {
+        atomic_fetch_add(&m->refused, 1);
+        return;
+    }
 
     if (strcmp(key, "host_state") == 0) { /* "parked,key_id,speaker" */
         if ((val[0] == '0' || val[0] == '1') && val[1] == ',') {
@@ -243,12 +282,86 @@ static void set_param(void *instance, const char *key, const char *val) {
     }
 }
 
+/* What the web page shows of the connection. Anyone who can reach the Move may
+ * read it, so nothing private goes in. */
+typedef struct {
+    mv_status_t s;
+    int tx, muted, parked, recording;
+    unsigned refused;
+} web_t;
+
+static uint32_t mix(uint32_t hash, uint32_t v) { return (hash ^ v) * 16777619u; }
+
+/* Reads the values, and counts up web_rev whenever one of them has changed. */
+static void web_values(movestar_t *m, web_t *w) {
+    mv_rec_status_t rec;
+    mv_engine_status(m->engine, &w->s);
+    mv_recorder_status(m->recorder, &rec);
+    w->tx = atomic_load(&m->tx_state) == (int)MV_PTT_TX;
+    w->muted = atomic_load(&m->muted);
+    w->parked = atomic_load(&m->parked);
+    w->recording = rec.recording;
+    w->refused = atomic_load(&m->refused);
+    const uint32_t all[] = {(uint32_t)w->s.link, (uint32_t)w->s.ready, (uint32_t)w->s.rx,
+                            (uint32_t)w->s.failed, (uint32_t)w->s.codec, w->s.event,
+                            w->s.links_version, (uint32_t)w->tx, (uint32_t)w->muted,
+                            (uint32_t)w->parked, (uint32_t)w->recording, w->refused};
+    uint32_t signature = 2166136261u;
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) signature = mix(signature, all[i]);
+    if (signature != m->web_signature || !m->web_rev) {
+        m->web_signature = signature;
+        m->web_rev++;
+    }
+}
+
+/* One flat JSON object, as Schwung Manager expects of "state". */
+static int web_state(movestar_t *m, char *buf, int buf_len) {
+    web_t w;
+    web_values(m, &w);
+    mv_stats_t stats;
+    mv_engine_stats(m->engine, &stats);
+    const mv_codec_info_t *codec =
+        w.s.codec >= 0 ? mv_codec_info((mv_codec_id_t)w.s.codec) : NULL;
+    char node[40], message[200];
+    if (mv_json_escape(w.s.node, node, sizeof(node)) < 0) node[0] = '\0';
+    if (mv_json_escape(w.s.message, message, sizeof(message)) < 0) message[0] = '\0';
+    int n = snprintf(buf, (size_t)buf_len,
+                     "{\"rui_rev\":%u,\"link\":%d,\"ready\":%d,\"failed\":%d,\"node\":\"%s\","
+                     "\"msg\":\"%s\",\"codec\":\"%s\",\"seconds\":%d,\"rx\":%d,\"tx\":%d,"
+                     "\"muted\":%d,\"parked\":%d,\"recording\":%d,\"refused\":%u,\"links\":\"",
+                     m->web_rev, (int)w.s.link, w.s.ready, w.s.failed, node, message,
+                     codec ? codec->key : "", w.s.link == MV_LINK_UP ? stats.seconds : 0,
+                     w.s.rx, w.tx, w.muted, w.parked, w.recording, w.refused);
+    if (n < 0 || n + 3 > buf_len) return -1;
+    /* a list being rewritten at this instant is left empty and sent next time */
+    unsigned version;
+    if (mv_engine_links(m->engine, m->web_links, sizeof(m->web_links), &version) < 0) {
+        m->web_links[0] = '\0';
+        m->web_signature = 0;
+    }
+    int l = mv_json_escape(m->web_links, buf + n, (size_t)(buf_len - n - 2));
+    if (l < 0) l = 0; /* too long for the buffer: no list */
+    n += l;
+    memcpy(buf + n, "\"}", 3);
+    return n + 2;
+}
+
 static int get_param(void *instance, const char *key, char *buf, int buf_len) {
     movestar_t *m = instance;
     if (!m || !key || !buf || buf_len <= 0) return -1;
     int n = -1;
     if (strcmp(key, "module_id") == 0) {
         n = snprintf(buf, (size_t)buf_len, "movestar");
+    } else if (strcmp(key, "session") == 0) {
+        /* Only the on-device screen can ask for this by name. It must never
+         * become part of "state" or of anything else a web page is given. */
+        n = snprintf(buf, (size_t)buf_len, "%s", m->session);
+    } else if (strcmp(key, "state") == 0) {
+        n = web_state(m, buf, buf_len);
+    } else if (strcmp(key, "rui_poll") == 0) { /* "revision:playing:tick:bpm" */
+        web_t w;
+        web_values(m, &w);
+        n = snprintf(buf, (size_t)buf_len, "%u:0:0:0", m->web_rev);
     } else if (strcmp(key, "status") == 0) {
         mv_status_t s;
         mv_engine_status(m->engine, &s);

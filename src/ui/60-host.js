@@ -112,6 +112,7 @@ globalThis.init = function () {
     keyId = 0;
     nextKeyId = (Date.now() % 0x3ffffff0) + 1;
     lastHostState = '';
+    session = '';
     pending = {};
     nodeStats = {};
     autoChecked = false;

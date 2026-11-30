@@ -16,7 +16,13 @@ static void *inst;
 static int16_t out[256];
 
 static void quiet(const char *msg) { (void)msg; }
-static void set(const char *k, const char *v) { api->set_param(inst, k, v); }
+/* As the on-device screen writes: the launch's code first. */
+static void set(const char *k, const char *v) {
+    static char code[64], all[20000];
+    CHECK(api->get_param(inst, "session", code, sizeof(code)) == 32);
+    snprintf(all, sizeof(all), "%s %s", code, v);
+    api->set_param(inst, k, all);
+}
 
 static const char *field(const char *key) {
     static char buf[1024], value[128];
@@ -128,6 +134,65 @@ int main(void) {
     CHECK(api->get_param(inst, "status", small, sizeof(small)) == -1);
     CHECK(api->get_param(inst, "nope", small, sizeof(small)) == -1);
     CHECK(strcmp(field("link"), "0") == 0);
+
+    /* writes without this launch's code do nothing at all */
+    char code[64], wrong_code[128], second[64];
+    CHECK(api->get_param(inst, "session", code, sizeof(code)) == 32);
+    CHECK(strspn(code, "0123456789abcdef") == 32);
+    api->set_param(inst, "mute", "1");
+    api->set_param(inst, "mute", " 1");
+    api->set_param(inst, "mute", "");
+    api->set_param(inst, "mute", code);
+    snprintf(wrong_code, sizeof(wrong_code), "%s1", code); /* no space */
+    api->set_param(inst, "mute", wrong_code);
+    snprintf(wrong_code, sizeof(wrong_code), "%.31s 1", code); /* a digit short */
+    api->set_param(inst, "mute", wrong_code);
+    snprintf(wrong_code, sizeof(wrong_code), "%s 1", code);
+    wrong_code[31] = wrong_code[31] == '0' ? '1' : '0';
+    api->set_param(inst, "mute", wrong_code);
+    CHECK(strcmp(field("mu"), "0") == 0);
+    const char *acts[] = {"connect", "config", "proc", "record", "capture", "replay", "dtmf",
+                          "save_config", "save_password", "dir_update", "dir_stats", "who"};
+    for (size_t i = 0; i < sizeof(acts) / sizeof(acts[0]); i++)
+        api->set_param(inst, acts[i], "506316");
+    usleep(100000);
+    CHECK(strcmp(field("link"), "0") == 0 && strcmp(field("rec"), "0") == 0);
+    CHECK(strcmp(field("wq"), "0") == 0 && strcmp(field("cfs"), "0") == 0);
+    snprintf(wrong_code, sizeof(wrong_code), "%s 1", code);
+    api->set_param(inst, "mute", wrong_code);
+    CHECK(strcmp(field("mu"), "1") == 0);
+    set("mute", "0");
+    /* another launch, another code, and the old one is no use there */
+    void *first = inst;
+    inst = api->create_instance("/nonexistent", NULL);
+    CHECK(inst && api->get_param(inst, "session", second, sizeof(second)) == 32);
+    CHECK(strcmp(code, second) != 0);
+    api->set_param(inst, "mute", wrong_code);
+    CHECK(strcmp(field("mu"), "0") == 0);
+    api->destroy_instance(inst);
+    inst = first;
+
+    /* what a web page is given: one JSON object, a revision that moves only
+     * when something does, and never the code */
+    static char web[40000], again[40000], poll[64], before[64];
+    CHECK(api->get_param(inst, "rui_poll", before, sizeof(before)) > 0);
+    CHECK(api->get_param(inst, "rui_poll", poll, sizeof(poll)) > 0 && !strcmp(poll, before));
+    CHECK(api->get_param(inst, "state", web, sizeof(web)) > 0);
+    CHECK(web[0] == '{' && web[strlen(web) - 1] == '}');
+    CHECK(strstr(web, "\"link\":0,") && strstr(web, "\"muted\":0,"));
+    CHECK(strstr(web, "\"links\":\"\"}"));
+    CHECK(strtoul(strstr(web, "\"rui_rev\":") + 10, NULL, 10) == strtoul(before, NULL, 10));
+    CHECK(!strstr(web, code));
+    api->set_param(inst, "mute", "1"); /* refused: counted, nothing else */
+    CHECK(api->get_param(inst, "rui_poll", poll, sizeof(poll)) > 0);
+    CHECK(strtoul(poll, NULL, 10) > strtoul(before, NULL, 10));
+    CHECK(api->get_param(inst, "state", again, sizeof(again)) > 0);
+    CHECK(strstr(again, "\"muted\":0,") && !strstr(again, "\"refused\":0,"));
+    set("mute", "1");
+    CHECK(api->get_param(inst, "state", again, sizeof(again)) > 0);
+    CHECK(strstr(again, "\"muted\":1,"));
+    set("mute", "0");
+    CHECK(api->get_param(inst, "state", small, sizeof(small)) == -1);
 
     /* the link screens, with no call: empty lists, plain figures, and a talker
      * query that says it is not connected */

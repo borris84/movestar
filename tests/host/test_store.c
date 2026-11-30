@@ -1,5 +1,6 @@
 /* Saving and downloading, with a script standing in for curl. */
 #include "check.h"
+#include "secret.h"
 #include "store.h"
 
 #include <sys/stat.h>
@@ -85,6 +86,7 @@ int main(void) {
     put("curl", script);
     CHECK(chmod(curl_path, 0755) == 0);
 
+    mv_secret_device_files("/nonexistent", "/nonexistent");
     mv_store_options_t opt = {curl_path, "/the/ca.pem", 200};
     mv_store_t *s = mv_store_create(dir, &opt, keep);
     CHECK(s);
@@ -107,7 +109,8 @@ int main(void) {
     CHECK(strstr(get("config.json"), "2000 | Hub"));
     CHECK(access(path("config.json.new"), F_OK) != 0);
 
-    /* password: private file, exact characters, never logged */
+    /* password: private file, exact characters, never logged. Without hardware
+     * numbers it can only be kept as typed. */
     const char *secret = "Zq9 \"x'\\|~`%$";
     CHECK(ask(s, MV_STORE_PASSWORD, secret) == MV_STORE_OK);
     CHECK(strcmp(get("secrets/password.txt"), secret) == 0);
@@ -124,6 +127,37 @@ int main(void) {
     CHECK(chmod(path("secrets/password.txt"), 0644) == 0);
     CHECK(ask(s, MV_STORE_PASSWORD, "next") == MV_STORE_OK);
     CHECK(mode_of("secrets/password.txt") == 0600);
+
+    /* with them it is sealed, whoever wrote it */
+    static char serial_path[300], card_path[300];
+    snprintf(serial_path, sizeof(serial_path), "%s", path("serial"));
+    snprintf(card_path, sizeof(card_path), "%s", path("cid"));
+    put("serial", "10000000abcdef01\n");
+    put("cid", "1b534d4531364742200123456789ab00\n");
+    mv_secret_device_files(serial_path, card_path);
+    char opened[300];
+    CHECK(ask(s, MV_STORE_PASSWORD, secret) == MV_STORE_OK);
+    const char *kept = get("secrets/password.txt");
+    CHECK(mv_secret_is_sealed(kept, strlen(kept)) && !strstr(kept, "Zq9"));
+    CHECK(mv_secret_open(kept, strlen(kept), opened, sizeof(opened)) == MV_SECRET_OK);
+    CHECK(strcmp(opened, secret) == 0);
+    CHECK(mode_of("secrets/password.txt") == 0600);
+    put("secrets/password.txt", "from the web page\n"); /* as Schwung Manager writes it */
+    int sealed = 0;
+    for (int i = 0; i < 100 && !sealed; i++) {
+        usleep(50000);
+        kept = get("secrets/password.txt");
+        sealed = mv_secret_is_sealed(kept, strlen(kept));
+    }
+    CHECK(sealed && mode_of("secrets/password.txt") == 0600);
+    CHECK(mv_secret_open(kept, strlen(kept), opened, sizeof(opened)) == MV_SECRET_OK);
+    CHECK(strcmp(opened, "from the web page") == 0);
+    CHECK(!strstr(logs, "Zq9") && !strstr(logs, "web page"));
+    static char before_idle[MV_SECRET_FILE_MAX];
+    snprintf(before_idle, sizeof(before_idle), "%s", kept);
+    usleep(1500000);
+    CHECK(strcmp(get("secrets/password.txt"), before_idle) == 0); /* sealed once */
+    mv_secret_device_files("/nonexistent", "/nonexistent");
 
     /* node directory */
     static char db[4000];

@@ -29,7 +29,8 @@ typedef enum {
     MV_AUTH_NETWORK_ERROR,
     MV_AUTH_TIMEOUT,
     MV_AUTH_NO_CURL,
-    MV_AUTH_CANCELLED
+    MV_AUTH_CANCELLED,
+    MV_AUTH_PASSWORD_UNREADABLE /* saved on another device, or damaged */
 } mv_auth_status_t;
 
 typedef struct {
@@ -71,8 +72,8 @@ mv_auth_result_t mv_appauth_request(const mv_auth_config_t *cfg,
                                     char token[MV_TOKEN_HEX_LEN + 1],
                                     const atomic_bool *cancel);
 
-/* Load the credentials Schwung Manager stores for this module:
- * <module_dir>/config.json "callsign" and <module_dir>/secrets/password.txt. */
+/* Load the credentials stored for this module: <module_dir>/config.json
+ * "callsign" and <module_dir>/secrets/password.txt, sealed or not (secret.h). */
 mv_auth_status_t mv_appauth_load_credentials(const char *module_dir,
                                              char *callsign, size_t callsign_cap,
                                              char *password, size_t password_cap);

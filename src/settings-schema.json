@@ -7,7 +7,7 @@
       "key": "password",
       "label": "AllStarLink portal password",
       "type": "password",
-      "help": "The password you use to sign in at",
+      "help": "Movestar encrypts it on the Move: at once if it is running, otherwise when you next open it. It is the password you use to sign in at",
       "help_url": "https://www.allstarlink.org/"
     },
     {

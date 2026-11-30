@@ -38,23 +38,6 @@ function resetLinkState() {
     dtmfSent = '';
 }
 
-/* "T2000,R2001,TW1AW" -> entries; "R000000" says the list was cut short. */
-function parseLinks(text) {
-    const list = [];
-    const names = {};
-    let cut = false;
-    String(text).split(',').forEach((part) => {
-        const m = /^([TRCL])([A-Za-z0-9\/-]{1,15})$/.exec(part.trim());
-        if (!m) return;
-        if (m[2] === '000000') cut = true;
-        else if (!names[m[2]]) {
-            names[m[2]] = true;
-            list.push({ mode: m[1], name: m[2] });
-        }
-    });
-    return { list: list, cut: cut };
-}
-
 function readLinks() {
     if (num('ls') === linksSeen) return;
     const raw = host_module_get_param('links');

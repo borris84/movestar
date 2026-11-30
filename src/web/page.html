@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Movestar</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 1rem; background: #0c0c0e; color: #e6e4eb;
+         font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 46rem; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 .75rem; }
+  h2 { font-size: 1.1rem; margin: 0 0 .6rem; }
+  h3 { font-size: .95rem; margin: 1rem 0 .35rem; color: #9d9ba3; }
+  section { background: #17171a; border: 1px solid #28272e; border-radius: 10px;
+            padding: 1rem; margin-bottom: 1rem; }
+  p { margin: .35rem 0; }
+  .muted { color: #9d9ba3; }
+  #headline { font-size: 1.15rem; font-weight: 600; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; margin: .5rem 0 0; }
+  dt { color: #9d9ba3; }
+  dd { margin: 0; }
+  ul, ol { list-style: none; margin: .25rem 0; padding: 0; }
+  li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .35rem 0;
+       border-top: 1px solid #28272e; }
+  li.over { border-top: 2px solid #e8a84c; }
+  .node { font-family: "IBM Plex Mono", ui-monospace, monospace; font-weight: 600; min-width: 5em; }
+  .about { flex: 1 1 14rem; }
+  .handle { cursor: grab; color: #9d9ba3; user-select: none; }
+  .fields { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; margin: .5rem 0; }
+  label { display: flex; flex-direction: column; gap: .15rem; font-size: .85rem; color: #9d9ba3; }
+  input { background: #0c0c0e; color: #e6e4eb; border: 1px solid #44434c; border-radius: 6px;
+          padding: .4rem .5rem; font: inherit; }
+  li input { flex: 1 1 12rem; }
+  button { background: #212126; color: #e6e4eb; border: 1px solid #44434c; border-radius: 6px;
+           padding: .4rem .7rem; font: inherit; cursor: pointer; }
+  button.main { background: #e8a84c; border-color: #e8a84c; color: #0c0c0e; font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid #5b8def; outline-offset: 2px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+        white-space: nowrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Movestar</h1>
+
+  <section aria-labelledby="connection-title">
+    <h2 id="connection-title">Connection</h2>
+    <p id="headline" role="status">Waiting for Movestar</p>
+    <dl id="details"></dl>
+    <h3 id="links-title">Connected nodes</h3>
+    <ul id="links" aria-labelledby="links-title"></ul>
+  </section>
+
+  <section aria-labelledby="favorites-title">
+    <h2 id="favorites-title">Favorites</h2>
+    <p id="account" class="muted"></p>
+    <p id="said" role="status"></p>
+    <p><button type="button" id="undo" hidden>Undo remove</button></p>
+    <ol id="favorites" aria-labelledby="favorites-title"></ol>
+
+    <h3>Add by node number</h3>
+    <!-- No <form>: the manager's sandbox blocks submitting one, event and all. -->
+    <div class="fields">
+      <label>Node number <input id="add-node" inputmode="numeric" autocomplete="off" size="9"></label>
+      <label>Name, optional <input id="add-name" autocomplete="off" maxlength="60"></label>
+      <button type="button" id="add" class="main">Add favorite</button>
+    </div>
+
+    <h3>Find a node</h3>
+    <div class="fields" role="search">
+      <label>Node number, call sign or place <input id="query" type="search" autocomplete="off" size="28"></label>
+      <button type="button" id="search">Search</button>
+    </div>
+    <p id="found" role="status" class="muted"></p>
+    <ul id="results" aria-label="Search results"></ul>
+  </section>
+
+  <p class="muted">Your call sign and password are set in Schwung Manager, on the Modules page
+    under Movestar.</p>
+</main>
+
+<script src="/static/schwung-remote-api.js"></script>
+<script>
+"use strict";
+/*@@SHARED@@*/
+
+const SETTINGS = '/modules/movestar/settings';
+const FAVORITES_MAX = 12000; /* leaves the device room for its other settings */
+const RESULTS = 30;
+const CODECS = { ulaw: 'mu-law', adpcm: 'ADPCM', gsm: 'GSM', g722: 'G.722', slin16: 'SLIN16',
+    opus: 'Opus' };
+const MODES = { T: 'transmit and receive', R: 'monitor only', C: 'connecting',
+    L: 'local monitor' };
+
+const $ = (id) => document.getElementById(id);
+
+function element(tag, text, attributes) {
+    const e = document.createElement(tag);
+    if (text !== undefined && text !== null) e.textContent = text;
+    Object.keys(attributes || {}).forEach((k) => e.setAttribute(k, attributes[k]));
+    return e;
+}
+
+/* Node numbers are read out digit by digit. */
+function spaced(node) {
+    return /^\d+$/.test(node) ? node.split('').join(' ') : node;
+}
+
+function nodeNumber(node) {
+    const span = element('span', null, { class: 'node' });
+    span.append(element('span', node, { 'aria-hidden': 'true' }),
+        element('span', spaced(node), { class: 'sr' }));
+    return span;
+}
+
+function nameOf(node) {
+    const found = /^\d+$/.test(node) ? directoryFind(node) : null;
+    if (!found) return '';
+    return [found.call, [found.desc, found.where].filter((s) => s).join(', ')]
+        .filter((s) => s).join(' — ');
+}
+
+/* ---- the connection ------------------------------------------------------- */
+
+const live = {};
+let liveAt = 0;
+let shownLinks = null;
+
+/* [words, node number, call sign]; the last two only during a call */
+function headline() {
+    const link = Number(live.link);
+    if (!link) return [live.msg || 'Not connected', '', ''];
+    const node = live.node || '';
+    const words = link === 1 ? 'Logging in to' : link !== 4 ? 'Calling'
+        : Number(live.ready) ? 'Connected to' : 'Connecting to';
+    /* the call sign is the directory name only when there is one */
+    const found = /^\d+$/.test(node) ? directoryFind(node) : null;
+    return [words, node, found ? found.call : ''];
+}
+
+let shownHeadline = '';
+
+/* Only a change is announced. */
+function renderHeadline() {
+    const [words, node, call] = headline();
+    const key = [words, node, call].join('|');
+    if (key === shownHeadline) return;
+    shownHeadline = key;
+    const at = $('headline');
+    at.textContent = '';
+    at.append(words);
+    if (node) at.append(' ', nodeNumber(node));
+    if (call) at.append(' ' + call);
+}
+
+function clock() {
+    const up = Number(live.link) === 4;
+    const total = Number(live.seconds || 0) + (up ? Math.floor((Date.now() - liveAt) / 1000) : 0);
+    const two = (n) => String(n).padStart(2, '0');
+    const hours = Math.floor(total / 3600);
+    return (hours ? hours + ':' + two(Math.floor(total / 60) % 60)
+        : Math.floor(total / 60)) + ':' + two(total % 60);
+}
+
+function renderTime() {
+    const at = $('time');
+    if (at) at.textContent = clock();
+}
+
+function renderLive() {
+    if (live.link === undefined) return;
+    renderHeadline();
+
+    const rows = [];
+    if (Number(live.link) !== 0) {
+        rows.push(['Node', nodeNumber(live.node || '')]);
+        const about = nameOf(live.node || '');
+        if (about) rows.push(['Description', about]);
+        if (live.codec) rows.push(['Codec', CODECS[live.codec] || live.codec]);
+        if (Number(live.link) === 4) rows.push(['Time', element('span', clock(), { id: 'time' })]);
+        const doing = [Number(live.tx) ? 'Transmitting' : Number(live.rx) ? 'Receiving' : 'Quiet'];
+        if (Number(live.muted)) doing.push('muted');
+        rows.push(['Audio', doing.join(', ')]);
+    }
+    if (Number(live.recording)) rows.push(['Recording', 'On']);
+    rows.push(['Movestar', Number(live.parked) ? 'In the background' : 'On screen']);
+    const details = $('details');
+    details.textContent = '';
+    rows.forEach(([term, value]) => {
+        const dd = element('dd');
+        dd.append(value);
+        details.append(element('dt', term), dd);
+    });
+    renderLinks();
+}
+
+function renderLinks() {
+    const text = Number(live.link) === 4 ? String(live.links || '') : '';
+    const key = text + '|' + directory.count;
+    if (key === shownLinks) return;
+    shownLinks = key;
+    const parsed = parseLinks(text);
+    $('links-title').textContent = 'Connected nodes' +
+        (parsed.list.length ? ' (' + parsed.list.length + (parsed.cut ? ' or more' : '') + ')' : '');
+    const list = $('links');
+    list.textContent = '';
+    parsed.list.forEach((entry) => {
+        const li = element('li');
+        const about = [nameOf(entry.name), MODES[entry.mode]].filter((s) => s).join(' · ');
+        li.append(nodeNumber(entry.name), element('span', about, { class: 'about' }));
+        list.append(li);
+    });
+    if (!parsed.list.length) list.append(element('li', 'None', { class: 'muted' }));
+}
+
+function onParams(params) {
+    let news = false;
+    Object.keys(params).forEach((key) => {
+        if (key.indexOf('overtake_dsp:') !== 0) return;
+        live[key.slice(13)] = params[key];
+        if (key === 'overtake_dsp:seconds') liveAt = Date.now();
+        news = true;
+    });
+    if (news) renderLive();
+}
+
+/* ---- favorites ------------------------------------------------------------ */
+
+let favoritesText = null; /* as last read or written */
+let removed = null;       /* {line, before} for Undo */
+let queue = Promise.resolve();
+
+function say(text) {
+    /* cleared first, so the same words are announced again */
+    $('said').textContent = '';
+    setTimeout(() => { $('said').textContent = text; }, 50);
+}
+
+function csrf() {
+    const m = /(?:^|;\s*)csrf_token=([^;]*)/.exec(document.cookie);
+    return m ? decodeURIComponent(m[1]) : '';
+}
+
+async function readSettings() {
+    const reply = await fetch(SETTINGS + '/values', { cache: 'no-store' });
+    if (!reply.ok) throw new Error('HTTP ' + reply.status);
+    return reply.json();
+}
+
+async function writeFavorites(text) {
+    const reply = await fetch(SETTINGS + '/set', {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': csrf() },
+        body: new URLSearchParams({ key: 'favorites', value: text })
+    });
+    if (!reply.ok) throw new Error('HTTP ' + reply.status);
+}
+
+/* Each edit starts from the file as it is now, since the Move writes it too.
+ * edit(lines) returns {lines, done} or {problem}. Edits take turns. */
+function change(edit) {
+    queue = queue.then(async () => {
+        const values = await readSettings();
+        const result = edit(String(values.favorites || '').split('\n'));
+        if (result.problem) {
+            say(result.problem);
+            return false;
+        }
+        const lines = result.lines.slice();
+        while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+        const text = lines.join('\n');
+        if (text.length > FAVORITES_MAX) {
+            say('The favorites list is full. Not saved');
+            return false;
+        }
+        await writeFavorites(text);
+        showFavorites(text);
+        say(result.done);
+        return true;
+    }).catch((e) => {
+        say('Could not save: ' + e.message);
+        return false;
+    });
+    return queue;
+}
+
+const indexOfNode = (lines, node) => lines.findIndex((line) => lineNode(line) === node);
+
+function addFavorite(node, name) {
+    return change((lines) => indexOfNode(lines, node) >= 0
+        ? { problem: spaced(node) + ' is already a favorite' }
+        : { lines: lines.concat([favoriteLine(node, name)]), done: 'Added ' + spaced(node) });
+}
+
+function renameFavorite(node, name) {
+    return change((lines) => {
+        const at = indexOfNode(lines, node);
+        if (at < 0) return { problem: spaced(node) + ' is no longer a favorite' };
+        lines[at] = favoriteLine(node, name);
+        return { lines: lines, done: 'Name saved for ' + spaced(node) };
+    });
+}
+
+function removeFavorite(node) {
+    return change((lines) => {
+        const at = indexOfNode(lines, node);
+        if (at < 0) return { problem: spaced(node) + ' is no longer a favorite' };
+        const next = lines.slice(at + 1).map(lineNode).find((n) => n) || '';
+        removed = { line: lines[at], before: next };
+        lines.splice(at, 1);
+        return { lines: lines, done: 'Removed ' + spaced(node) };
+    }).then((ok) => { $('undo').hidden = !(ok && removed); });
+}
+
+function undoRemove() {
+    if (!removed) return;
+    const back = removed;
+    change((lines) => {
+        const node = lineNode(back.line);
+        if (indexOfNode(lines, node) >= 0) return { problem: spaced(node) + ' is already back' };
+        const at = back.before ? indexOfNode(lines, back.before) : -1;
+        lines.splice(at < 0 ? lines.length : at, 0, back.line);
+        return { lines: lines, done: 'Restored ' + spaced(node) };
+    }).then((ok) => {
+        if (!ok) return;
+        removed = null;
+        $('undo').hidden = true;
+        focusOn(lineNode(back.line), 'name');
+    });
+}
+
+/* Move a node's line to just before another node's, or to the end (''). */
+function placeFavorite(node, before) {
+    return change((lines) => {
+        const from = indexOfNode(lines, node);
+        if (from < 0 || node === before) return { problem: 'Nothing moved' };
+        const line = lines.splice(from, 1)[0];
+        const at = before ? indexOfNode(lines, before) : -1;
+        lines.splice(at < 0 ? lines.length : at, 0, line);
+        const place = parseFavorites(lines.join('\n')).findIndex((f) => f.node === node) + 1;
+        return { lines: lines, done: spaced(node) + ' moved to place ' + place };
+    });
+}
+
+/* up or down one place among the favorites, skipping lines that are not */
+function stepFavorite(node, step) {
+    return change((lines) => {
+        const nodes = parseFavorites(lines.join('\n')).map((f) => f.node);
+        const from = nodes.indexOf(node);
+        const to = from + step;
+        if (from < 0 || to < 0 || to >= nodes.length) return { problem: 'Nothing moved' };
+        const a = indexOfNode(lines, node);
+        const b = indexOfNode(lines, nodes[to]);
+        const line = lines[a];
+        lines[a] = lines[b];
+        lines[b] = line;
+        return { lines: lines, done: spaced(node) + ' moved to place ' + (to + 1) };
+    });
+}
+
+function focusOn(node, act) {
+    const row = $('favorites').querySelector('[data-node="' + node + '"]');
+    if (!row) return;
+    let at = row.querySelector('[data-act="' + act + '"]');
+    if (!at || at.disabled) at = row.querySelector('[data-act="name"]');
+    at.focus();
+}
+
+function button(text, act, label, run) {
+    const b = element('button', text, { type: 'button', 'data-act': act, 'aria-label': label });
+    b.addEventListener('click', run);
+    return b;
+}
+
+function showFavorites(text) {
+    favoritesText = text;
+    const list = $('favorites');
+    const active = document.activeElement;
+    const row = active && list.contains(active) ? active.closest('li') : null;
+    const keep = row ? { node: row.dataset.node, act: active.dataset.act,
+        index: Array.from(list.children).indexOf(row) } : null;
+    const favorites = parseFavorites(text);
+    list.textContent = '';
+    favorites.forEach((f, i) => {
+        const li = element('li', null, { 'data-node': f.node });
+        const handle = element('span', '⠿', { class: 'handle', draggable: 'true',
+            'aria-hidden': 'true', title: 'Drag to reorder' });
+        handle.addEventListener('dragstart', (e) => {
+            e.dataTransfer.setData('text/plain', f.node);
+            e.dataTransfer.setDragImage(li, 0, 0);
+        });
+        li.addEventListener('dragover', (e) => { e.preventDefault(); li.classList.add('over'); });
+        li.addEventListener('dragleave', () => li.classList.remove('over'));
+        li.addEventListener('drop', (e) => {
+            e.preventDefault();
+            li.classList.remove('over');
+            const node = e.dataTransfer.getData('text/plain');
+            if (favorites.some((x) => x.node === node)) placeFavorite(node, f.node);
+        });
+        const name = element('input', null, { 'data-act': 'name', maxlength: '60',
+            'aria-label': 'Name for ' + spaced(f.node), placeholder: 'No name' });
+        name.defaultValue = f.label;
+        name.addEventListener('change', () => renameFavorite(f.node, name.value));
+        const up = button('▲', 'up', 'Move ' + spaced(f.node) + ' up',
+            () => stepFavorite(f.node, -1));
+        const down = button('▼', 'down', 'Move ' + spaced(f.node) + ' down',
+            () => stepFavorite(f.node, 1));
+        up.disabled = i === 0;
+        down.disabled = i === favorites.length - 1;
+        const remove = button('Remove', 'remove', 'Remove ' + spaced(f.node), () => {
+            removeFavorite(f.node);
+        });
+        li.append(handle, nodeNumber(f.node), name, up, down, remove,
+            element('span', nameOf(f.node), { class: 'about muted' }));
+        list.append(li);
+    });
+    if (!favorites.length) list.append(element('li', 'No favorites yet', { class: 'muted' }));
+    if (keep) {
+        if (list.querySelector('[data-node="' + keep.node + '"]')) focusOn(keep.node, keep.act);
+        else if (favorites.length) {
+            focusOn(favorites[Math.min(keep.index, favorites.length - 1)].node, 'name');
+        } else $('add-node').focus();
+    }
+    showResults();
+}
+
+/* Picks up what was changed on the Move, but never under a name being typed. */
+async function refresh() {
+    try {
+        const values = await readSettings();
+        $('account').textContent = values.callsign && values.password__is_set ? ''
+            : 'To connect, set your call sign and password on the Movestar settings page.';
+        const text = String(values.favorites || '');
+        const active = document.activeElement;
+        const typing = active && active.dataset.act === 'name' &&
+            active.value !== active.defaultValue;
+        if (text !== favoritesText && !typing) showFavorites(text);
+    } catch (e) {
+        if (favoritesText === null) say('Could not read the favorites: ' + e.message);
+    }
+}
+
+/* ---- finding nodes -------------------------------------------------------- */
+
+let query = '';
+
+function showResults() {
+    const list = $('results');
+    const active = document.activeElement;
+    const keep = active && list.contains(active) ? active.dataset.node : null;
+    list.textContent = '';
+    if (!query) return;
+    const mine = parseFavorites(favoritesText || '').map((f) => f.node);
+    const hits = directorySearch(query, RESULTS);
+    hits.nodes.forEach((n) => {
+        const li = element('li');
+        const have = mine.indexOf(n.node) >= 0;
+        const add = button(have ? 'Added' : 'Add', 'add',
+            (have ? 'Already a favorite: ' : 'Add ') + spaced(n.node) + ' ' + n.call,
+            () => { if (!have) addFavorite(n.node, n.call); });
+        add.setAttribute('data-node', n.node);
+        /* stays focusable after adding, so the keyboard keeps its place */
+        if (have) add.setAttribute('aria-disabled', 'true');
+        li.append(nodeNumber(n.node), element('span', nameOf(n.node), { class: 'about' }), add);
+        list.append(li);
+    });
+    if (keep) {
+        const again = list.querySelector('button[data-node="' + keep + '"]');
+        if (again) again.focus();
+    }
+}
+
+async function loadNodeDirectory() {
+    if (directory.text) return true;
+    try {
+        const reply = await fetch('state/nodedb.txt', { cache: 'no-cache' });
+        if (!reply.ok) throw new Error('HTTP ' + reply.status);
+        directorySet(await reply.text());
+    } catch (e) {
+        return false;
+    }
+    if (directory.text) {
+        renderLive();
+        if (favoritesText !== null) showFavorites(favoritesText);
+    }
+    return !!directory.text;
+}
+
+async function search() {
+    query = $('query').value.trim();
+    if (!query) {
+        $('found').textContent = 'Type a node number, call sign or place';
+        showResults();
+        return;
+    }
+    if (!await loadNodeDirectory()) {
+        $('found').textContent = 'The node directory is not on the Move yet. Movestar downloads it when it starts.';
+        return;
+    }
+    const total = directorySearch(query, RESULTS).total;
+    $('found').textContent = !total ? 'No matching nodes'
+        : total > RESULTS ? total + ' matches, showing ' + RESULTS
+            : total + (total === 1 ? ' match' : ' matches');
+    showResults();
+}
+
+/* ---- start ---------------------------------------------------------------- */
+
+/* The button, or Enter in one of its fields. */
+function onSubmit(button, fields, run) {
+    $(button).addEventListener('click', run);
+    fields.forEach((id) => $(id).addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing) return;
+        e.preventDefault();
+        run();
+    }));
+}
+
+onSubmit('add', ['add-node', 'add-name'], () => {
+    const node = $('add-node').value.replace(/\s/g, '');
+    if (!/^[1-9]\d{3,6}$/.test(node)) {
+        say('A node number has 4 to 7 digits');
+        $('add-node').focus();
+        return;
+    }
+    addFavorite(node, $('add-name').value).then((ok) => {
+        if (!ok) return;
+        $('add-node').value = '';
+        $('add-name').value = '';
+    });
+});
+onSubmit('search', ['query'], search);
+$('undo').addEventListener('click', undoRemove);
+
+if (window.schwungRemote) {
+    window.schwungRemote.onParamChange(onParams);
+}
+refresh().then(loadNodeDirectory);
+setInterval(refresh, 3000);
+setInterval(renderTime, 1000);
+</script>
+</body>
+</html>

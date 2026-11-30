@@ -1,7 +1,8 @@
 /* Downloads and file writes on behalf of the UI: the node directory, a node's
  * live status, the settings file and the password.
  *
- * Two worker threads do the work, one saving and one downloading. Functions marked "audio" never block and are
+ * Two worker threads do the work, one saving and one downloading. The saving one
+ * also seals a password the settings page wrote (secret.h). Functions marked "audio" never block and are
  * for the audio callback. Only the two addresses below are ever fetched. */
 #ifndef MV_STORE_H
 #define MV_STORE_H
@@ -17,7 +18,7 @@ typedef enum {
     MV_STORE_DIRECTORY = 0, /* arg ignored -> state/nodedb.txt */
     MV_STORE_STATS,         /* arg: node number -> state/stats.json */
     MV_STORE_CONFIG,        /* arg: the whole config.json */
-    MV_STORE_PASSWORD,      /* arg: the password -> secrets/password.txt */
+    MV_STORE_PASSWORD,      /* arg: the password -> secrets/password.txt, sealed */
     MV_STORE_KINDS
 } mv_store_kind_t;
 

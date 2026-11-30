@@ -1,6 +1,7 @@
 #include "appauth.h"
 
 #include "json.h"
+#include "secret.h"
 #include "childproc.h"
 
 #include <ctype.h>
@@ -35,6 +36,7 @@ const char *mv_auth_status_text(mv_auth_status_t s) {
     case MV_AUTH_TIMEOUT: return "Timed out";
     case MV_AUTH_NO_CURL: return "Cannot run curl";
     case MV_AUTH_CANCELLED: return "Cancelled";
+    case MV_AUTH_PASSWORD_UNREADABLE: return "Enter the password again";
     }
     return "Unknown";
 }
@@ -256,14 +258,17 @@ mv_auth_status_t mv_appauth_load_credentials(const char *module_dir,
     if (!callsign_valid(callsign)) return MV_AUTH_BAD_CALLSIGN;
     for (char *p = callsign; *p; p++) *p = (char)toupper((unsigned char)*p);
 
-    char secret[512];
+    char secret[MV_SECRET_FILE_MAX + 1];
     snprintf(path, sizeof(path), "%s/secrets/password.txt", module_dir);
-    if (read_small_file(path, secret, sizeof(secret)) <= 0) return MV_AUTH_NO_PASSWORD;
-    trim_newline(secret);
-    mv_auth_status_t out = MV_AUTH_OK;
-    if (!secret[0]) out = MV_AUTH_NO_PASSWORD;
-    else if (strlen(secret) >= password_cap) out = MV_AUTH_PASSWORD_TOO_LONG;
-    else memcpy(password, secret, strlen(secret) + 1);
+    n = read_small_file(path, secret, sizeof(secret));
+    if (n <= 0) return MV_AUTH_NO_PASSWORD;
+    mv_secret_status_t kept = mv_secret_open(secret, (size_t)n, password, password_cap);
     mv_wipe(secret, sizeof(secret));
-    return out;
+    switch (kept) {
+    case MV_SECRET_OK: return MV_AUTH_OK;
+    case MV_SECRET_NONE: return MV_AUTH_NO_PASSWORD;
+    case MV_SECRET_TOO_LONG: return MV_AUTH_PASSWORD_TOO_LONG;
+    case MV_SECRET_UNREADABLE: break;
+    }
+    return MV_AUTH_PASSWORD_UNREADABLE;
 }

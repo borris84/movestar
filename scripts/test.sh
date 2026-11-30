@@ -50,7 +50,8 @@ CODEC=($DSP/codec.c $DSP/adpcm.c $DSP/ulaw.c "$OUT"/third_party/*.o "$OPUS/lib/l
 
 run test_levels  $DSP/levels.c
 run test_spawn   $DSP/childproc.c
-run test_appauth $DSP/appauth.c $DSP/json.c $DSP/childproc.c
+run test_appauth $DSP/appauth.c $DSP/secret.c $DSP/json.c $DSP/childproc.c
+run test_secret  $DSP/secret.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c
 run test_resolve $DSP/resolve.c
 run test_codec   $DSP/md5.c $DSP/ulaw.c
 run test_codecs  "${CODEC[@]}" $DSP/limiter.c $DSP/resample.c
@@ -58,19 +59,21 @@ run test_board
 run test_chain   $DSP/chain.c $DSP/limiter.c "$RNNOISE/lib/librnnoise.a"
 run test_choice  $DSP/choice.c "${CODEC[@]}"
 run test_recorder $DSP/recorder.c $DSP/resample.c
-run test_store   $DSP/store.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c $DSP/resolve.c
+run test_store   $DSP/store.c $DSP/secret.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c $DSP/resolve.c
 run test_audio   $DSP/resample.c $DSP/limiter.c
 run test_jitter  $DSP/jitter.c
 run test_ptt     $DSP/ptt.c $DSP/cue.c
 run test_iax2    $DSP/iax2.c $DSP/md5.c
 run test_plugin  $DSP/chain.c $DSP/levels.c $DSP/recorder.c "$RNNOISE/lib/librnnoise.a" $DSP/plugin.c $DSP/engine.c $DSP/ptt.c $DSP/cue.c $DSP/iax2.c $DSP/md5.c \
                  $DSP/jitter.c $DSP/limiter.c $DSP/resample.c $DSP/resolve.c $DSP/choice.c \
-                 $DSP/store.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c \
+                 $DSP/store.c $DSP/secret.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c \
                  "${CODEC[@]}" tests/host/fake_dialer.c
 if command -v node >/dev/null 2>&1; then
   echo "=== test_ui ==="
   node tests/ui/test_ui.mjs
+  echo "=== test_web ==="
+  node tests/web/test_web.mjs
 else
-  echo "=== test_ui SKIPPED (no node) ==="
+  echo "=== test_ui and test_web SKIPPED (no node) ==="
 fi
 echo "All host tests passed."

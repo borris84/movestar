@@ -60,7 +60,14 @@ const resetDsp = () => Object.assign(dsp, {
 resetDsp();
 
 Date.now = () => now;
-const hostSet = (k, v) => {
+/* The DSP's code for this launch: it ignores any write that does not start
+ * with it, so the pretend DSP insists on it too. */
+const SESSION = '0123456789abcdef0123456789abcdef';
+let session = SESSION;
+const hostSet = (k, sent) => {
+    const code = /^([0-9a-f]{32})? ([\s\S]*)$/.exec(String(sent));
+    assert.ok(code && (!dspUp || code[1] === session), 'write without the code: ' + k);
+    const v = code[2];
     assert.ok(!RESERVED.includes(k), 'UI writes reserved param "' + k + '"');
     assert.ok(handled.has(k), 'DSP ignores param "' + k + '"');
     writes.push([k, v]);
@@ -144,6 +151,7 @@ Object.assign(globalThis, {
         if (key === 'who') return server.talkers;
         if (key === 'stats') return server.figures;
         if (key === 'message') return server.message;
+        if (key === 'session') return session;
         assert.equal(key, 'status');
         return Object.entries(dsp).map(([k, v]) => k + '=' + v).join(';');
     },

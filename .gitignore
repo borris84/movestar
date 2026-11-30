@@ -10,3 +10,6 @@ __pycache__/
 config.json
 secrets/
 state/
+
+# Drafts that must not be published
+docs/private/

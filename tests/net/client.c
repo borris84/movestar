@@ -29,6 +29,14 @@ static uint64_t now_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
+/* As the on-device screen writes: the launch's code first. */
+static void set(const char *key, const char *value) {
+    static char code[64], all[1200];
+    if (!code[0] && api->get_param(inst, "session", code, sizeof(code)) != 32) exit(1);
+    snprintf(all, sizeof(all), "%s %s", code, value);
+    api->set_param(inst, key, all);
+}
+
 static void run(int ms) {
     int16_t *in = (int16_t *)(mailbox + MOVE_AUDIO_IN_OFFSET);
     int16_t out[256];
@@ -38,7 +46,7 @@ static void run(int ms) {
     while (next < until) {
         if (!stalled && next >= report) { /* what ui.js does */
             snprintf(state, sizeof(state), "%u,%u,%u", parked, key_id, speaker);
-            api->set_param(inst, "host_state", state);
+            set("host_state", state);
             report = next + 200000000ull;
         }
         for (int i = 0; i < 128; i++) {
@@ -74,21 +82,21 @@ int main(void) {
     while (fgets(line, sizeof(line), stdin)) {
         char cmd[32] = "", arg[900] = "";
         sscanf(line, "%31s %899[^\n]", cmd, arg);
-        if (strcmp(cmd, "connect") == 0) api->set_param(inst, "connect", arg);
-        else if (strcmp(cmd, "disconnect") == 0) api->set_param(inst, "disconnect", "1");
-        else if (strcmp(cmd, "config") == 0) api->set_param(inst, "config", arg);
+        if (strcmp(cmd, "connect") == 0) set("connect", arg);
+        else if (strcmp(cmd, "disconnect") == 0) set("disconnect", "1");
+        else if (strcmp(cmd, "config") == 0) set("config", arg);
         else if (strcmp(cmd, "key") == 0) key_id = (unsigned)atoi(arg);
         else if (strcmp(cmd, "parked") == 0) parked = (unsigned)atoi(arg);
         else if (strcmp(cmd, "stall") == 0) stalled = atoi(arg);
         else if (strcmp(cmd, "mic") == 0) sscanf(arg, "%lf %lf", &mic_hz, &mic_amp);
         else if (strcmp(cmd, "noise") == 0) mic_noise = atof(arg);
         else if (strcmp(cmd, "speaker") == 0) speaker = (unsigned)atoi(arg);
-        else if (strcmp(cmd, "proc") == 0) api->set_param(inst, "proc", arg);
+        else if (strcmp(cmd, "proc") == 0) set("proc", arg);
         else if (strcmp(cmd, "run") == 0) run(atoi(arg));
         else if (strcmp(cmd, "dtmf") == 0 || strcmp(cmd, "who") == 0 || strcmp(cmd, "mute") == 0 ||
                  strcmp(cmd, "rec_config") == 0 || strcmp(cmd, "record") == 0 ||
                  strcmp(cmd, "capture") == 0 || strcmp(cmd, "replay") == 0)
-            api->set_param(inst, cmd, arg);
+            set(cmd, arg);
         else if (strcmp(cmd, "get") == 0) { /* replies with that parameter instead */
             static char value[40000];
             if (api->get_param(inst, arg, value, sizeof(value)) < 0) value[0] = '\0';

@@ -8,8 +8,9 @@ tried against a node; see `docs/PHASE2-RESULTS.md`. Phase 3 passed live testing
 (`docs/PHASE3-RESULTS.md`). Phase 4 passed live testing
 (`docs/PHASE4-RESULTS.md`). Phase 5 was reported good in live use
 (`docs/PHASE5-RESULTS.md`). Phase 6 is complete; recordings load into a Move
-set, and a few live checks stay open (`docs/PHASE6-RESULTS.md`). Phase 7 is built, with live checks
-pending (`docs/PHASE7-RESULTS.md`). Everything still marked
+set, and a few live checks stay open (`docs/PHASE6-RESULTS.md`). Phase 7 was
+reported good in live use (`docs/PHASE7-RESULTS.md`). Phase 8 is built, with
+live checks pending (`docs/PHASE8-RESULTS.md`). Everything still marked
 **[VERIFY]** needs a hardware or live-network test before code depends on it.
 
 ---
@@ -186,6 +187,11 @@ Proven on the Move (Schwung 1.9.2):
 Rules the module must follow:
 - **Never name a param `load`, `unload` or `__ready`.** Schwung consumes them;
   `load` destroys the DSP.
+- **Every write starts with a per-launch code** that the on-device UI reads with
+  `get_param("session")`. Parameter writes can reach a tool from elsewhere than
+  its own screen, and these ones connect, transmit and record. The code must
+  never appear in `state` or anything else a web page is given. Writes without
+  it are ignored and counted.
 - In the foreground `set_param` can be dropped. Use the blocking form for user
   actions, at most one plain write per tick, and verify restored settings.
 - `announce()` is silent while parked; call `host_send_screenreader` directly.
@@ -223,6 +229,14 @@ about 220 ms, a wrong password rejected cleanly, and an empty CA bundle refused.
 No TLS library is linked. (Schwung's own `host_http_download` skips certificate
 checks, so it is not used for anything sensitive. The node database and stats
 downloads go through the same verified path.)
+
+**The password at rest** (`src/dsp/secret.c`): `secrets/password.txt` is sealed
+(encrypted and authenticated, HMAC-SHA256) with a key stretched from the CPU
+serial number and the storage card ID, so the file is no use away from this Move.
+Movestar seals what it saves itself, and what Schwung Manager writes within about
+a second of seeing it, or at its next launch. It is not proof against someone who
+can run code on the device. A password that no longer opens asks to be entered
+again.
 
 ---
 
@@ -394,9 +408,13 @@ each. Both writers use that one file:
 - the module re-reads `config.json` once a second (the documented pattern).
 
 Step-button slot assignments go in a `speed_dials` field in the same file.
-**Phase 2:** a `web_ui.html` Tool tab with a real favorites editor (drag to
-reorder, search the DB from the browser) plus a live status dashboard,
-through the `overtake_dsp:` param channel.
+`web_ui.html` (built from `src/web/page.html`) is the Tool tab in Schwung
+Manager's Remote UI while Movestar runs: a favorites editor (add, rename, move,
+drag, remove with undo, directory search) and a live view of the connection.
+It saves through the manager's settings route, never through the DSP, and reads
+the live view from `get_param("state")`, refreshed when `rui_poll` changes. It
+cannot connect or transmit. The favorites and link-list formats are shared with
+the on-device UI (`src/ui/25-shared.js`).
 
 ---
 
@@ -548,7 +566,7 @@ copied in. The asl-client-examples are a protocol reference only.
 | **6 Recording (done)** | 3 modes, sources, Capture buffer, Loop replay | Files import into a Move set |
 | **7 Background & polish** | Background duck, auto-reconnect, TX timeout, announcements, help.json | Screen-reader walkthrough clean |
 | **8 Web** | settings-schema complete; web_ui.html Tool tab (favorites editor + live dashboard) | — |
-| **9 Release** | GitHub Actions build, release.json, README, catalog entry | — |
+| **9 Release** | GitHub Actions build, release.json, README, in the user's own GitHub repository; no Schwung catalog entry | — |
 
 ---
 
@@ -577,6 +595,10 @@ Decided (2026-11-29):
 - Two-way test: the user can hear what Movestar transmits through 506318.
 - The Schwung fix is parked as low priority (draft kept, not submitted). Until
   then the single-slot limit (§2) stands.
+
+Decided (2026-11-30):
+- Movestar is published to the user's own GitHub repository only. It is not
+  submitted to the Schwung catalog: it is too niche.
 
 No open questions remain for Phase 1.
 

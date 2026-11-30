@@ -168,13 +168,25 @@ function sayNav(text) {
 
 /* ---- talking to the DSP --------------------------------------------------- */
 
+/* Every write starts with this launch's code, or the DSP ignores it. Until the
+ * DSP is there to give it, writes go without and are repeated later. */
+let session = '';
+
+function sealed(value) {
+    if (!session) {
+        const code = String(host_module_get_param('session') || '');
+        if (/^[0-9a-f]{32}$/.test(code)) session = code;
+    }
+    return session + ' ' + value;
+}
+
 /* A plain write can be dropped while the tool is in the foreground, so anything
  * the user did is sent in the blocking form. */
 function send(key, value) {
     if (typeof host_module_set_param_blocking === 'function') {
-        host_module_set_param_blocking(key, String(value), 200);
+        host_module_set_param_blocking(key, sealed(value), 200);
     } else {
-        host_module_set_param(key, String(value));
+        host_module_set_param(key, sealed(value));
     }
 }
 
@@ -200,7 +212,7 @@ function refreshHostState() {
     if (state === lastHostState && now - lastHostStateAt < HOST_STATE_REFRESH_MS) return false;
     lastHostState = state;
     lastHostStateAt = now;
-    host_module_set_param('host_state', state);
+    host_module_set_param('host_state', sealed(state));
     return true;
 }
 

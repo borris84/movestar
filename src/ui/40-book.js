@@ -43,7 +43,6 @@ function checkRequests() {
 /* ---- config.json: account, favorites, step buttons ------------------------ */
 
 const CONFIG_MAX = 16000;
-const FAVORITE_LINE = /^\s*([1-9]\d{3,6})(?:\s*\|?\s*(.*?))?\s*$/;
 const STEP_COUNT = 16;
 
 let config = {};
@@ -51,16 +50,6 @@ let configText = '';
 let configBad = false;
 let favorites = [];
 let speedDials = {}; /* step button 1-16 -> node */
-
-/* One "node | label" per line; the label is optional. */
-function parseFavorites(text) {
-    const out = [];
-    String(text || '').split('\n').forEach((line) => {
-        const m = FAVORITE_LINE.exec(line);
-        if (m && !out.some((f) => f.node === m[1])) out.push({ node: m[1], label: m[2] || '' });
-    });
-    return out;
-}
 
 /* "1=506316,3=55553" */
 function parseSteps(text) {
@@ -131,16 +120,6 @@ function isFavorite(node) {
 
 function favoriteLines() {
     return String(config.favorites || '').split('\n');
-}
-
-function lineNode(line) {
-    const m = FAVORITE_LINE.exec(line);
-    return m ? m[1] : '';
-}
-
-function favoriteLine(node, label) {
-    const clean = String(label || '').replace(/[|\r\n]/g, ' ').trim();
-    return clean ? node + ' | ' + clean : node;
 }
 
 /* Lines we do not understand stay where they are. */

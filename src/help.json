@@ -9,7 +9,9 @@
         "and AllStarLink",
         "portal password.",
         "Schwung Manager can",
-        "set them too.",
+        "set them too. The",
+        "password is saved",
+        "encrypted.",
         "",
         "Press the top track",
         "button for Quick",
@@ -242,6 +244,10 @@
     {
       "title": "Passwords",
       "lines": [
+        "Saved encrypted, and",
+        "only usable on this",
+        "Move.",
+        "",
         "Each character is",
         "spoken. If Schwung",
         "debug logging is on,",
@@ -401,6 +407,26 @@
         "",
         "Both are forgotten",
         "when you quit."
+      ]
+    },
+    {
+      "title": "On the web",
+      "lines": [
+        "While Movestar runs,",
+        "open Schwung Manager,",
+        "Remote UI, then Tool.",
+        "It shows the",
+        "connection and the",
+        "connected nodes, and",
+        "edits favorites.",
+        "",
+        "It cannot connect or",
+        "transmit.",
+        "",
+        "Call sign and",
+        "password are on the",
+        "Modules page, under",
+        "Movestar."
       ]
     },
     {
