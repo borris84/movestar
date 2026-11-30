@@ -4,6 +4,7 @@
  * allocation, no locks, no logging. All threads belong to the engine and are
  * made and joined in create_instance and destroy_instance. */
 #include "engine.h"
+#include "levels.h"
 #include "plugin_api_v1.h"
 #include "ptt.h"
 #include "store.h"
@@ -17,7 +18,6 @@
 /* The UI repeats its report about every 200 ms. Silence this long means it has
  * stalled or died, and a held or latched key must not stay on the air. */
 #define UI_STALL_FRAMES (MV_PTT_RATE * 3 / 2)
-#define DUCK_12DB 0.25119f
 
 /* End-of-over sound styles, in the order the UI offers them. */
 enum { END_BEEP = 0, END_CHIRP, END_OFF, END_STYLES };
@@ -27,11 +27,17 @@ typedef struct {
     mv_store_t *store;
 
     /* from set_param */
-    atomic_int parked, duck;
+    atomic_int parked;
     atomic_uint key_id, host_state_age;
     atomic_int key_style, key_db, end_style, end_db;
     atomic_uint config_rev;
     atomic_int muted;
+    atomic_int speaker; /* the built-in speaker is in use */
+    atomic_int volume_db, duck_db;
+    atomic_int sidetone_on, duck_on_tx;
+    _Atomic float sidetone_gain;
+    atomic_uint proc_rev;
+    atomic_int side_open;
 
     /* from render_block */
     atomic_int tx_state;
@@ -43,6 +49,7 @@ typedef struct {
     int rx_was_active;
     uint32_t releases_seen;
     float rx_gain;
+    uint32_t headphones_run;
 } movestar_t;
 
 static const host_api_v1_t *g_host = NULL;
@@ -61,7 +68,9 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     if (!m) return NULL;
     mv_ptt_init(&m->ptt);
     m->rx_gain = 1.0f;
-    atomic_store(&m->duck, 1);
+    atomic_store(&m->speaker, 1); /* assume the speaker until told otherwise */
+    atomic_store(&m->duck_db, 12);
+    atomic_store(&m->duck_on_tx, 1);
     atomic_store(&m->key_db, -20);
     atomic_store(&m->end_db, -20);
     atomic_store(&m->host_state_age, UI_STALL_FRAMES + 1);
@@ -98,22 +107,39 @@ static int within(int v, int low, int high, int fallback) {
     return v >= low && v <= high ? v : fallback;
 }
 
-/* "revision|duck|key style,key dB,end style,end dB|codec,codec,..." */
+/* "revision|background cut dB,volume dB|key style,key dB,end style,end dB|codec,..." */
 static void configure(movestar_t *m, const char *val) {
     unsigned rev;
-    int duck, ks, kdb, es, edb;
+    int duck, volume, ks, kdb, es, edb;
     char codecs[64];
-    if (sscanf(val, "%u|%d|%d,%d,%d,%d|%63s", &rev, &duck, &ks, &kdb, &es, &edb, codecs) != 7)
+    if (sscanf(val, "%u|%d,%d|%d,%d,%d,%d|%63s", &rev, &duck, &volume, &ks, &kdb, &es, &edb,
+               codecs) != 8)
         return;
     mv_codec_list_t list = mv_codec_list_parse(codecs);
     if (!list.count) return;
     mv_engine_set_codecs(m->engine, mv_codec_list_pack(&list));
-    atomic_store(&m->duck, duck != 0);
+    atomic_store(&m->duck_db, within(duck, 0, 40, 12));
+    atomic_store(&m->volume_db, within(volume, -40, 12, 0));
     atomic_store(&m->key_style, within(ks, 0, MV_KEY_STYLES - 1, 0));
     atomic_store(&m->key_db, within(kdb, -40, -6, -20));
     atomic_store(&m->end_style, within(es, 0, END_STYLES - 1, 0));
     atomic_store(&m->end_db, within(edb, -40, -6, -20));
     atomic_store(&m->config_rev, rev);
+}
+
+/* "revision|tx|rx|sidetone,dB|duck": see mv_proc_parse. Acknowledged only once
+ * the engine can take it; the UI resends until then. */
+static void process_settings(movestar_t *m, const char *val) {
+    char *end;
+    unsigned long rev = strtoul(val, &end, 10);
+    mv_proc_cfg_t cfg;
+    mv_proc_defaults(&cfg);
+    if (!rev || *end != '|' || !mv_proc_parse(end + 1, &cfg)) return;
+    if (!mv_engine_set_proc(m->engine, &cfg)) return;
+    atomic_store(&m->sidetone_on, cfg.sidetone_on);
+    atomic_store(&m->sidetone_gain, powf(10.0f, cfg.sidetone_db / 20.0f));
+    atomic_store(&m->duck_on_tx, cfg.duck_on_tx);
+    atomic_store(&m->proc_rev, (unsigned)rev);
 }
 
 /* "id|argument": a download or a file write for the UI. */
@@ -128,11 +154,14 @@ static void set_param(void *instance, const char *key, const char *val) {
     movestar_t *m = instance;
     if (!m || !key || !val) return;
 
-    if (strcmp(key, "host_state") == 0) { /* "parked,key_id" */
+    if (strcmp(key, "host_state") == 0) { /* "parked,key_id,speaker" */
         if ((val[0] == '0' || val[0] == '1') && val[1] == ',') {
-            unsigned long id = strtoul(val + 2, NULL, 10);
+            char *end;
+            unsigned long id = strtoul(val + 2, &end, 10);
             atomic_store(&m->parked, val[0] == '1');
             atomic_store(&m->key_id, (unsigned)id);
+            /* anything but a clear "no" counts as the speaker */
+            atomic_store(&m->speaker, !(end[0] == ',' && end[1] == '0'));
             atomic_store(&m->host_state_age, 0);
         }
     } else if (strcmp(key, "connect") == 0) {
@@ -142,6 +171,8 @@ static void set_param(void *instance, const char *key, const char *val) {
         mv_engine_disconnect(m->engine);
     } else if (strcmp(key, "config") == 0) {
         configure(m, val);
+    } else if (strcmp(key, "proc") == 0) {
+        process_settings(m, val);
     } else if (strcmp(key, "mute") == 0) {
         atomic_store(&m->muted, val[0] == '1');
     } else if (strcmp(key, "dtmf") == 0) {
@@ -182,7 +213,7 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
                      "link=%d;ready=%d;rx=%d;failed=%d;ev=%u;node=%s;msg=%s;codec=%s;buf=%d;"
                      "tx=%d;txs=%u;rel=%u;why=%u;parked=%d;cfg=%u;"
                      "dbs=%u;dbr=%d;sts=%u;str=%d;cfs=%u;cfr=%d;pws=%u;pwr=%d;"
-                     "ls=%u;wq=%u;wr=%d;mu=%d",
+                     "ls=%u;wq=%u;wr=%d;mu=%d;prc=%u;sg=%d",
                      (int)s.link, s.ready, s.rx, s.failed, s.event, s.node, s.message,
                      codec ? codec->key : "", s.buffer_ms,
                      atomic_load(&m->tx_state),
@@ -193,7 +224,8 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
                      id[MV_STORE_STATS], (int)result[MV_STORE_STATS],
                      id[MV_STORE_CONFIG], (int)result[MV_STORE_CONFIG],
                      id[MV_STORE_PASSWORD], (int)result[MV_STORE_PASSWORD],
-                     s.links_version, s.who_id, s.who_result, atomic_load(&m->muted));
+                     s.links_version, s.who_id, s.who_result, atomic_load(&m->muted),
+                     atomic_load(&m->proc_rev), atomic_load(&m->side_open));
     } else if (strcmp(key, "links") == 0) { /* "version|T2000,R2001" */
         /* the list is written after its version, which is not yet known */
         const int room = 12;
@@ -213,12 +245,13 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
         mv_engine_stats(m->engine, &s);
         n = snprintf(buf, (size_t)buf_len,
                      "au=%llu;ad=%llu;wu=%llu;wd=%llu;tu=%llu;td=%llu;pu=%lu;pd=%lu;rs=%lu;"
-                     "fd=%lu;late=%u;lost=%u;skip=%u;rtt=%d;secs=%d;txs=%d",
+                     "fd=%lu;late=%u;lost=%u;skip=%u;rtt=%d;secs=%d;txs=%d;load=%d;peak=%d",
                      (unsigned long long)s.audio_up, (unsigned long long)s.audio_down,
                      (unsigned long long)s.wire_up, (unsigned long long)s.wire_down,
                      (unsigned long long)s.total_up, (unsigned long long)s.total_down,
                      s.packets_up, s.packets_down, s.resent, s.frames_down, s.late, s.lost,
-                     s.skipped, s.rtt_ms, s.seconds, s.tx_seconds);
+                     s.skipped, s.rtt_ms, s.seconds, s.tx_seconds, s.load_permille,
+                     s.peak_us);
     }
     return (n >= 0 && n < buf_len) ? n : -1;
 }
@@ -289,9 +322,22 @@ static void render_block(void *instance, int16_t *out, int frames) {
 
     int16_t rx[MV_BLOCK_MAX];
     mv_engine_speaker(m->engine, rx, frames);
-    /* mute and background duck apply to received audio, not to local sounds */
-    float target = atomic_load(&m->muted) ? 0.0f
-                   : (parked && atomic_load(&m->duck)) ? DUCK_12DB : 1.0f;
+    /* The sidetone is heard only through headphones or line out, steadily
+     * reported as such by a UI that is still alive. */
+    int speaker = atomic_load(&m->speaker) || age > UI_STALL_FRAMES;
+    m->headphones_run = mv_headphones_run(m->headphones_run, atomic_load(&m->speaker), age, frames);
+    int open = mv_monitor_gate_open(atomic_load(&m->sidetone_on), m->headphones_run);
+    atomic_store(&m->side_open, open);
+    int16_t side[MV_BLOCK_MAX];
+    int got = mv_engine_sidetone(m->engine, side, frames, open && m->ptt.state == MV_PTT_TX);
+    float side_gain = atomic_load(&m->sidetone_gain);
+    for (int i = 0; i < got; i++) tone[i] += (float)side[i] * side_gain;
+
+    /* volume, mute and ducking apply to received audio, not to local sounds */
+    float target = powf(10.0f, (float)atomic_load(&m->volume_db) / 20.0f);
+    if (parked) target *= powf(10.0f, -(float)atomic_load(&m->duck_db) / 20.0f);
+    if (atomic_load(&m->duck_on_tx) && speaker && m->ptt.state != MV_PTT_IDLE) target = 0.0f;
+    if (atomic_load(&m->muted)) target = 0.0f;
     float step = (target - m->rx_gain) / (float)frames;
     for (int i = 0; i < frames; i++) {
         m->rx_gain += step;

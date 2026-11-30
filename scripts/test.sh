@@ -35,6 +35,7 @@ DSP=src/dsp
 
 # Third-party code is built once, without warnings or sanitizers.
 OPUS="$("$SCRIPT_DIR/deps.sh")"
+RNNOISE="$("$SCRIPT_DIR/deps.sh" "" rnnoise)"
 mkdir -p "$OUT/third_party"
 for f in third_party/gsm/src/*.c; do
   "$CC" -O2 -w -DSASR -DNeedFunctionPrototypes=1 -Ithird_party/gsm/inc -c "$f" \
@@ -43,7 +44,8 @@ done
 for f in third_party/g722/*.c; do
   "$CC" -O2 -w -Ithird_party/g722 -c "$f" -o "$OUT/third_party/$(basename "$f" .c).o"
 done
-FLAGS+=(-isystem third_party/g722 -isystem third_party/gsm/inc -isystem "$OPUS/include/opus")
+FLAGS+=(-isystem third_party/g722 -isystem third_party/gsm/inc -isystem "$OPUS/include/opus"
+        -isystem "$RNNOISE/include")
 CODEC=($DSP/codec.c $DSP/adpcm.c $DSP/ulaw.c "$OUT"/third_party/*.o "$OPUS/lib/libopus.a")
 
 run test_levels  $DSP/levels.c
@@ -53,13 +55,14 @@ run test_resolve $DSP/resolve.c
 run test_codec   $DSP/md5.c $DSP/ulaw.c
 run test_codecs  "${CODEC[@]}" $DSP/limiter.c $DSP/resample.c
 run test_board
+run test_chain   $DSP/chain.c $DSP/limiter.c "$RNNOISE/lib/librnnoise.a"
 run test_choice  $DSP/choice.c "${CODEC[@]}"
 run test_store   $DSP/store.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c $DSP/resolve.c
 run test_audio   $DSP/resample.c $DSP/limiter.c
 run test_jitter  $DSP/jitter.c
 run test_ptt     $DSP/ptt.c $DSP/cue.c
 run test_iax2    $DSP/iax2.c $DSP/md5.c
-run test_plugin  $DSP/plugin.c $DSP/engine.c $DSP/ptt.c $DSP/cue.c $DSP/iax2.c $DSP/md5.c \
+run test_plugin  $DSP/chain.c $DSP/levels.c "$RNNOISE/lib/librnnoise.a" $DSP/plugin.c $DSP/engine.c $DSP/ptt.c $DSP/cue.c $DSP/iax2.c $DSP/md5.c \
                  $DSP/jitter.c $DSP/limiter.c $DSP/resample.c $DSP/resolve.c $DSP/choice.c \
                  $DSP/store.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c \
                  "${CODEC[@]}" tests/host/fake_dialer.c

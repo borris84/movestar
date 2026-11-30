@@ -21,6 +21,7 @@ rm -rf "$OUT" dist/movestar-module.tar.gz
 mkdir -p "$OUT/certs"
 
 OPUS="$("$SCRIPT_DIR/deps.sh" "${CROSS_PREFIX%-}")"
+RNNOISE="$("$SCRIPT_DIR/deps.sh" "${CROSS_PREFIX%-}" rnnoise)"
 OBJ=build/obj-arm64
 rm -rf "$OBJ" && mkdir -p "$OBJ"
 
@@ -43,12 +44,15 @@ printf '{ global: move_plugin_init_v2; local: *; };\n' > "$OBJ/exports.map"
   src/dsp/iax2.c src/dsp/md5.c src/dsp/ulaw.c src/dsp/jitter.c src/dsp/limiter.c \
   src/dsp/resample.c src/dsp/codec.c src/dsp/adpcm.c src/dsp/choice.c \
   src/dsp/appauth.c src/dsp/childproc.c src/dsp/json.c src/dsp/resolve.c src/dsp/store.c \
-  "$OBJ"/*.o "$OPUS/lib/libopus.a" \
+  src/dsp/chain.c src/dsp/levels.c \
+  "$OBJ"/*.o "$OPUS/lib/libopus.a" "$RNNOISE/lib/librnnoise.a" \
   -Isrc/dsp -isystem third_party/g722 -isystem third_party/gsm/inc \
-  -isystem "$OPUS/include/opus" -o "$OUT/dsp.so" -lpthread -lm -lresolv
+  -isystem "$OPUS/include/opus" -isystem "$RNNOISE/include" \
+  -o "$OUT/dsp.so" -lpthread -lm -lresolv
 
 mkdir -p "$OUT/licenses"
 cp THIRD_PARTY_LICENSES.md third_party/gsm/COPYRIGHT "$OUT/licenses/"
+cp "$RNNOISE/COPYING" "$OUT/licenses/COPYING.rnnoise"
 cp src/module.json src/settings-schema.json src/help.json "$OUT/"
 # One file: see src/ui/10-core.js.
 cat src/ui/*.js > "$OUT/ui.js"

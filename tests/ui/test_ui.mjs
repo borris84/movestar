@@ -35,6 +35,7 @@ for (const key of RESERVED) assert.ok(!handled.has(key), 'DSP uses reserved para
 
 const spoken = [];
 const screen = [];
+let speaker = true; /* the built-in speaker is in use */
 const writes = [];
 const leds = {};
 const files = {};
@@ -52,7 +53,7 @@ const dsp = {};
 const resetDsp = () => Object.assign(dsp, {
     link: 0, ready: 0, rx: 0, failed: 0, ev: 0, node: '', msg: '', tx: 0, txs: 0, rel: 0,
     why: 0, parked: 0, codec: '', buf: 80, cfg: 0, dbs: 0, dbr: 0, sts: 0, str: 0, cfs: 0,
-    cfr: 0, pws: 0, pwr: 0, ls: 0, wq: 0, wr: 0, mu: 0,
+    cfr: 0, pws: 0, pwr: 0, ls: 0, wq: 0, wr: 0, mu: 0, prc: 0, sg: 0,
 });
 resetDsp();
 
@@ -63,6 +64,7 @@ const hostSet = (k, v) => {
     writes.push([k, v]);
     if (k === 'config' && autoAck) dsp.cfg = Number(String(v).split('|')[0]);
     if (k === 'mute' && autoAck) dsp.mu = Number(v);
+    if (k === 'proc' && autoAck) dsp.prc = Number(String(v).split('|')[0]);
     if (k === 'who' && autoAck && server.who) Object.assign(dsp, { wq: Number(v), wr: server.who });
     const job = JOBS[k];
     if (!job || !autoAck) return;
@@ -109,6 +111,7 @@ globalThis.__shared = {
     MoveRow1: 43, MoveCopy: 60, MoveLeft: 62, MoveRight: 63, MoveStep1: 16,
     LightGrey: 118, White: 120, Blue: 33, Purple: 22, AzureBlue: 16,
     MoveRow2: 42, MoveRow3: 41, MoveRow4: 40, MoveUndo: 56, MoveMute: 88, MoveSample: 118,
+    MoveUp: 55, MoveDown: 54, MoveKnob1: 71,
     WhiteLedOff: 0, WhiteLedDim: 16, WhiteLedBright: 124,
     decodeDelta: (v) => (v === 0 ? 0 : v < 64 ? v : v - 128),
     setLED: (n, c) => { leds[n] = c; },
@@ -124,6 +127,7 @@ Object.assign(globalThis, {
     clear_screen() {}, host_flush_display() {}, fill_rect() {},
     print: (x, y, text) => { assert.equal(typeof text, 'string'); screen.push(text); },
     host_file_exists: (p) => p in files,
+    host_speaker_active: () => speaker,
     host_send_screenreader: (t) => spoken.push('direct:' + t),
     host_suspend_overtake: () => { suspended++; },
     host_read_file: (p) => (p in files ? files[p] : null),
@@ -303,8 +307,8 @@ goto(6); click();
 assert.equal(last(), 'Pad PTT: Latching');
 pad(true); pad(false); assert.ok(keyed() > 0); pad(true); pad(false); assert.equal(keyed(), 0);
 const stored = () => JSON.parse(files[SETTINGS]);
-assert.deepEqual([stored().node, stored().play, stored().pad, stored().duck],
-    ['506316', 2, 1, 1]);
+assert.deepEqual([stored().node, stored().play, stored().pad, stored().audio.duck],
+    ['506316', 2, 1, 12]);
 
 /* parking releases a latch, and says so only outside the air */
 pad(true); pad(false);
@@ -318,7 +322,7 @@ tick();
 pad(true); pad(false);
 globalThis.overtakeParked = true;
 tick();
-assert.equal(lastWrite('host_state'), '1,0');
+assert.equal(lastWrite('host_state'), '1,0,1');
 
 /* news while parked goes straight to the speech engine; nothing is drawn */
 let drew = 0;
@@ -331,7 +335,7 @@ assert.equal(drew, 0);
 globalThis.overtakeParked = false;
 globalThis.onResume();
 tick();
-assert.equal(lastWrite('host_state'), '0,0');
+assert.equal(lastWrite('host_state'), '0,0,1');
 
 /* one-touch disconnect */
 connectDsp();
@@ -339,7 +343,7 @@ pad(true); pad(false);
 writes.length = 0;
 midi(0xB0, 119, 127);
 assert.deepEqual(writes.map((w) => w[0]), ['host_state', 'disconnect']);
-assert.equal(writes[0][1], '0,0');
+assert.equal(writes[0][1], '0,0,1');
 
 /* a link drop releases the key */
 connectDsp();
@@ -363,7 +367,7 @@ writes.length = 0;
 tick();
 let sentConfig = lastWrite('config');
 let [rev, duck, cues, codecs] = configParts(sentConfig);
-assert.deepEqual([duck, cues, codecs], ['0', '1,-10,2,-30', 'ulaw,g722,slin16,opus,adpcm']);
+assert.deepEqual([duck, cues, codecs], ['0,0', '1,-10,2,-30', 'ulaw,g722,slin16,opus,adpcm']);
 writes.length = 0;
 tick();
 assert.equal(lastWrite('config'), sentConfig, 'resent while unacknowledged');
@@ -379,7 +383,7 @@ const shift = (down) => midi(0xB0, 49, down ? 127 : 0);
 const back = () => midi(0xB0, 51, 127);
 const enabledList = () => configParts(lastWrite('config'))[3];
 fresh({ favorites: '506316' });
-goto(7);
+goto(8);
 click();
 assert.match(last(), /^Codecs\..*S lin 16: On, priority 1 of 6/);
 click();
@@ -417,7 +421,7 @@ assert.equal(suspended, 0);
 assert.equal(last(), 'Codecs');
 
 /* the Sounds screen */
-goto(8);
+goto(9);
 click();
 assert.match(last(), /^Sounds\. Key sound: Blip/);
 click();
@@ -681,7 +685,7 @@ startAt({ callsign: 'n0call', favorites: '506316 | n2dyi portable\n55553 | 70cm 
 assert.equal(spoken[0], 'Movestar. node 5 0 6 3 1 6, N2DYI, N2DYI portable');
 goto(1); click();
 assert.equal(last(), 'Node: 5 5 5 5 3, Parrot+, 70cm 9A1AA/P');
-goto(9); click();
+goto(10); click();
 assert.match(last(), /Call sign: N0CALL$/);
 click();
 assert.match(last(), /Now: N0CALL$/);
@@ -759,7 +763,7 @@ assert.equal(leds[75], 0);
 
 /* account: call sign */
 startAt({ favorites: '2000' }, { password: false });
-goto(9); click(); tick();
+goto(10); click(); tick();
 assert.match(last(), /^Account\. Call sign: not set/);
 click();
 typePads('n0', true);
@@ -807,7 +811,7 @@ assert.equal(lastWrite('save_password'), undefined);
 
 /* with Schwung's debug log on, speaking a password records it: warn first */
 startAt({ callsign: 'N0CALL' }, { log: true });
-goto(9); click(); turnTo('Password'); wheelClick();
+goto(10); click(); turnTo('Password'); wheelClick();
 assert.match(last(), /^Warning\..*including each password character.*Done$/);
 wheelClick(); /* the first choice backs out */
 assert.equal(last(), 'Password: Saved');
@@ -857,7 +861,7 @@ assert.equal(files[CONFIG], '{"callsign":');
 
 /* the directory can be updated by hand */
 startAt({ callsign: 'N0CALL' });
-goto(9); click(); turnTo('Node directory');
+goto(10); click(); turnTo('Node directory');
 assert.equal(last(), 'Node directory: 6 nodes. Click to update');
 n = spoken.length;
 wheelClick(); tick();
@@ -1103,5 +1107,250 @@ turnTo('Mute'); wheelClick();
 assert.equal(last(), 'Muted');
 turnTo('Reconnect'); wheelClick();
 assert.match(last(), /^Already connected/);
+assert.ok(!spoken.some((t) => /undefined|NaN|null|\[object/.test(t)));
+
+/* ---- audio ---------------------------------------------------------------- */
+
+/* The UI and chain.c must agree on the order of a chain's numbers, and every
+ * value the UI can choose must be inside the range the DSP accepts. */
+const chainC = readFileSync(new URL('src/dsp/chain.c', root), 'utf8');
+const dspFields = ['denoise', 'gain_db', 'eq_on', 'low.freq', 'low.gain', 'mid.freq',
+    'mid.gain', 'mid.q', 'high.freq', 'high.gain', 'comp_on', 'threshold_db', 'ratio',
+    'attack_ms', 'release_ms', 'makeup_db', 'agc_on', 'agc_target_db', 'agc_max_db',
+    'limit_on', 'limit_db'];
+const uiKeys = [...source.slice(source.indexOf('const CHAIN = {'),
+    source.indexOf('/* settings outside the chains'))
+    .matchAll(/^    (\w+): \[/gm)].map((m) => m[1]);
+assert.equal(uiKeys.length, dspFields.length);
+const ranges = {};
+for (const m of chainC.matchAll(/clampf\(v\[(\d+)\], (-?[\d.]+)f?, (-?[\d.]+)f?\)/g)) {
+    ranges[Number(m[1])] = [Number(m[2]), Number(m[3])];
+}
+assert.ok(Object.keys(ranges).length >= 16);
+const steps = (a, b, s) => Array.from({ length: Math.floor((b - a) / s) + 1 }, (_, i) => a + i * s);
+const chainSource = source.slice(source.indexOf('const CHAIN = {'),
+    source.indexOf('/* settings outside the chains'));
+const chainSpec = new Function('steps', chainSource + 'return CHAIN;')(steps);
+uiKeys.forEach((key, i) => {
+    if (!ranges[i]) return; /* on/off */
+    for (const v of chainSpec[key][1]) {
+        assert.ok(v >= ranges[i][0] && v <= ranges[i][1], key + ' ' + v + ' outside DSP range');
+    }
+});
+
+const UP = 55, DOWN = 54;
+const procParts = () => lastWrite('proc').split('|');
+const chainValue = (chain, key) =>
+    Number(procParts()[chain === 'tx' ? 1 : 2].split(',')[uiKeys.indexOf(key)]);
+const settingsNow = () => JSON.parse(files[SETTINGS]);
+const knob = (k, dir = 1) => midi(0xB0, 71 + k, dir > 0 ? 1 : 127);
+const touch = (k) => { midi(0x90, k, 127); midi(0x90, k, 0); };
+const startAudio = (audio) => {
+    speaker = true;
+    startAt({ callsign: 'N0CALL' }, { settings: audio ? { audio } : {} });
+};
+
+/* what the DSP gets at the start: everything off, and acknowledged */
+startAudio();
+assert.equal(procParts()[1], '0,0,0,120,0,1000,0,1,3000,0,0,-20,3,10,150,0,0,-18,20,0,-3');
+assert.equal(procParts()[3], '0,-10');
+assert.equal(procParts()[4], '1');
+assert.equal(configParts(lastWrite('config'))[1], '12,0');
+writes.length = 0;
+tick(); tick();
+assert.equal(lastWrite('proc'), undefined, 'not resent once taken');
+/* resent until the DSP has it */
+autoAck = false;
+cc(UP);
+writes.length = 0;
+goto(7); click(); openItem('Microphone'); turnTo('Noise removal'); wheelClick(); tick();
+const unacked = lastWrite('proc');
+assert.ok(unacked);
+writes.length = 0;
+tick(200);
+assert.equal(lastWrite('proc'), unacked);
+autoAck = true;
+tick(200); tick(200); writes.length = 0; tick(200);
+assert.equal(lastWrite('proc'), undefined);
+
+/* the Audio menu: on/off items flip, numbers open for adjusting */
+startAudio();
+goto(7); click();
+assert.match(last(), /^Audio\. Volume: 0 decibels$/);
+openItem('Microphone');
+assert.match(last(), /^Microphone processing\. The limiter is always on\. Noise removal: Off$/);
+wheelClick();
+assert.equal(last(), 'Noise removal: On');
+assert.equal(chainValue('tx', 'denoise'), 1);
+turn(1);
+assert.equal(last(), 'Microphone gain: 0 decibels');
+wheelClick();
+assert.match(last(), /^Adjusting Microphone gain, 0 decibels/);
+turn(1); turn(1); turn(1);
+assert.equal(last(), 'plus 3 decibels');
+tick(200);
+assert.equal(chainValue('tx', 'gain'), 3);
+turn(-1);
+assert.equal(last(), 'plus 2 decibels');
+wheelClick();
+assert.equal(last(), 'Microphone gain: plus 2 decibels', 'a click closes it');
+turn(1);
+assert.equal(last(), 'Equalizer: Off', 'and the wheel moves again');
+turn(-1); wheelClick();
+cc(BACK);
+assert.equal(last(), 'Microphone gain: plus 2 decibels', 'Back closes it too');
+cc(BACK);
+assert.equal(last(), 'Microphone');
+tick(500);
+assert.equal(settingsNow().audio.tx.gain, 2);
+assert.equal(settingsNow().audio.tx.denoise, 1);
+
+/* limits */
+openItem('Microphone'); turnTo('Microphone gain'); wheelClick();
+for (let i = 0; i < 60; i++) turn(1);
+assert.equal(last(), 'plus 30 decibels');
+for (let i = 0; i < 80; i++) turn(-1);
+assert.equal(last(), 'minus 20 decibels');
+cc(BACK);
+openItem('Reset');
+assert.equal(last(), 'Microphone processing reset, all off');
+tick();
+assert.equal(chainValue('tx', 'gain'), 0);
+
+/* the equaliser page, and the knobs following the page */
+openItem('EQ settings');
+assert.match(last(), /^Microphone equalizer\. Low frequency: 120 hertz$/);
+touch(0);
+assert.equal(last(), 'Low frequency: 120 hertz');
+knob(0); assert.equal(last(), '150 hertz');
+touch(5);
+assert.equal(last(), 'High frequency: 3 kilohertz');
+knob(6, -1); knob(6, -1);
+assert.equal(last(), 'minus 2 decibels');
+touch(4); assert.equal(last(), 'Middle Q: 1');
+touch(7);
+assert.equal(last(), 'Knob 8 not used here');
+tick(200);
+assert.equal(chainValue('tx', 'lf'), 150);
+assert.equal(chainValue('tx', 'hg'), -2);
+openItem('Make flat');
+tick(200);
+assert.equal(chainValue('tx', 'hg'), 0);
+assert.equal(chainValue('tx', 'lf'), 150, 'only the gains');
+cc(BACK); cc(BACK);
+
+/* incoming has its own chain */
+openItem('Incoming'); openItem('Automatic gain'); tick(200);
+assert.equal(chainValue('rx', 'agcOn'), 1);
+assert.equal(chainValue('tx', 'agcOn'), 0);
+openItem('Limiter'); tick(200);
+assert.equal(chainValue('rx', 'limOn'), 1);
+
+/* knobs elsewhere */
+startAudio();
+const homeKnobs = ['Volume: 0 decibels', 'Microphone gain: 0 decibels',
+    'Sidetone level: minus 10 decibels', 'Background volume cut: minus 12 decibels',
+    'Key and end sound level: minus 20 decibels', 'Microphone noise removal: Off',
+    'Incoming noise removal: Off', 'Microphone compressor threshold: Off'];
+homeKnobs.forEach((text, k) => { touch(k); assert.equal(last(), text); });
+n = spoken.length;
+midi(0x90, 3, 0); midi(0x80, 3, 0);
+assert.equal(spoken.length, n, 'lifting the finger says nothing');
+writes.length = 0;
+knob(0, -1); knob(0, -1);
+assert.equal(last(), 'minus 2 decibels');
+tick(200);
+assert.equal(configParts(lastWrite('config'))[1], '12,-2');
+knob(3); knob(3);
+assert.equal(last(), 'minus 16 decibels');
+knob(4); tick(200);
+assert.equal(configParts(lastWrite('config'))[2], '0,-15,0,-15');
+knob(5); knob(6); tick(200);
+assert.equal(chainValue('tx', 'denoise'), 1);
+assert.equal(chainValue('rx', 'denoise'), 1);
+knob(5, -1); assert.equal(last(), 'Off');
+knob(7);
+assert.equal(last(), 'minus 10 decibels');
+knob(7); knob(7); tick(200);
+assert.equal(chainValue('tx', 'compOn'), 1);
+assert.equal(chainValue('tx', 'th'), -18);
+knob(7, -1); knob(7, -1); knob(7, -1);
+assert.equal(last(), 'Off');
+tick(200);
+assert.equal(chainValue('tx', 'compOn'), 0);
+
+/* + and - */
+cc(UP); cc(UP);
+assert.equal(last(), 'Volume 0 decibels');
+cc(DOWN);
+assert.equal(last(), 'Volume minus 1 decibel');
+tick(200);
+assert.equal(configParts(lastWrite('config'))[1], '16,-1');
+/* silently while talking */
+online();
+play(true); play(false); tick();
+n = spoken.length;
+cc(UP); knob(1);
+assert.equal(spoken.length, n);
+play(true); play(false);
+
+/* sidetone: warned first, whichever way it is switched on */
+startAudio();
+goto(7); click(); openItem('Sidetone');
+assert.match(last(), /^Sidetone: hear yourself while talking\. Sidetone: Off$/);
+wheelClick();
+assert.match(last(), /^Warning\..*feed back.*Done$/);
+wheelClick();
+assert.equal(last(), 'Sidetone: Off', 'the first choice backs out');
+wheelClick(); turn(1); wheelClick();
+assert.equal(last(), 'Sidetone on, muted while the built-in speaker is in use');
+tick(200);
+assert.equal(procParts()[3], '1,-10');
+turnTo('Sidetone is');
+assert.equal(last(), 'Sidetone is: muted while the built-in speaker is in use');
+speaker = false;
+tick();
+assert.equal(lastWrite('host_state').split(',')[2], '0', 'the DSP is told at once');
+turn(-1); turn(1);
+assert.equal(last(), 'Sidetone is: heard while you talk');
+n = spoken.length;
+speaker = true;
+tick();
+assert.match(spokenSince(n), /Sidetone muted: headphones disconnected/);
+turnTo('Sidetone: On'); wheelClick();
+assert.equal(last(), 'Sidetone: Off', 'switching off needs no warning');
+n = spoken.length;
+speaker = false; tick(); speaker = true; tick();
+assert.ok(!/Sidetone muted/.test(spokenSince(n)));
+cc(BACK);
+turnTo('Sidetone'); wheelClick(); knob(0);
+assert.match(last(), /^Warning\./);
+cc(BACK);
+tick(500);
+assert.equal(settingsNow().audio.side, 0);
+/* turning it further off with the knob: nothing to warn about */
+knob(0, -1);
+assert.equal(last(), 'Off');
+
+/* saved audio settings come back; nonsense falls back to the defaults */
+startAudio({ tx: { gain: 6, denoise: 1, mf: 999, th: 'x' }, rx: 5, volume: 99, duck: 6,
+    side: 1, sideDb: -14 });
+assert.equal(chainValue('tx', 'gain'), 6);
+assert.equal(chainValue('tx', 'denoise'), 1);
+assert.equal(chainValue('tx', 'mf'), 1000);
+assert.equal(chainValue('tx', 'th'), -20);
+assert.equal(procParts()[3], '1,-14');
+assert.equal(configParts(lastWrite('config'))[1], '6,0');
+
+/* the statistics show what the processing costs */
+startAudio();
+online();
+server.figures = 'load=87;peak=2400';
+cc(STATS_CC); tick();
+turnTo('Engine load');
+assert.equal(last(), 'Engine load: 8.7 percent of one core');
+turn(1);
+assert.equal(last(), 'Longest engine pass: 2.4 milliseconds');
+
 assert.ok(!spoken.some((t) => /undefined|NaN|null|\[object/.test(t)));
 console.log('ok');

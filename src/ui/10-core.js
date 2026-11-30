@@ -14,7 +14,7 @@
 
 import { MoveBack, MoveMainButton, MoveMainKnob, MovePlay, MoveDelete, MoveShift, MovePad1,
     MoveRow1, MoveRow2, MoveRow3, MoveRow4, MoveCopy, MoveLeft, MoveRight, MoveStep1,
-    MoveUndo, MoveMute, MoveSample,
+    MoveUndo, MoveMute, MoveSample, MoveUp, MoveDown, MoveKnob1,
     Black, DarkGrey, LightGrey, White, Red, Green, Blue, Purple, AzureBlue,
     WhiteLedOff, WhiteLedDim, WhiteLedBright }
     from '/data/UserData/schwung/shared/constants.mjs';
@@ -177,8 +177,13 @@ function send(key, value) {
     }
 }
 
+/* Anything but a clear "no" counts as the built-in speaker. */
+function speakerInUse() {
+    return typeof host_speaker_active === 'function' ? !!host_speaker_active() : true;
+}
+
 function hostState() {
-    return (globalThis.overtakeParked ? 1 : 0) + ',' + keyId;
+    return (globalThis.overtakeParked ? 1 : 0) + ',' + keyId + ',' + (speakerInUse() ? 1 : 0);
 }
 
 function sendKeyNow() {
@@ -301,7 +306,7 @@ function loadSettings() {
         node: /^[1-9]\d{3,6}$/.test(stored.node) ? stored.node : '',
         play: whole(stored.play, 2, 0),
         pad: whole(stored.pad, 2, 0),
-        duck: whole(stored.duck, 1, 1),
+        audio: loadAudio(stored),
         codecs: order,
         off: off,
         keySound: whole(stored.keySound, 2, 0),
@@ -319,7 +324,7 @@ function enabled(codec) {
 }
 
 function configString() {
-    return [configRevision, settings.duck,
+    return [configRevision, settings.audio.duck + ',' + settings.audio.volume,
         [settings.keySound, LEVELS[settings.keyLevel], settings.endSound,
             LEVELS[settings.endLevel]].join(','),
         settings.codecs.filter(enabled).join(',')].join('|');
@@ -380,6 +385,7 @@ function pollStatus() {
     /* the DSP may still be loading, or a write may have been lost */
     if (num('cfg') !== configRevision) send('config', configString());
     else autoUpdateDirectory();
+    syncAudio();
     checkRequests();
     pollLink();
     if (!seen) {

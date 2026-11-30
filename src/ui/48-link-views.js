@@ -112,6 +112,10 @@ const STATS_ITEMS = [
         num('buf') + ' milliseconds')),
     figure('Round trip', 'Round trip time', (f) => f.rtt === undefined || f.rtt < 0
         ? plain('-', 'not measured yet') : plain(f.rtt + ' ms', f.rtt + ' milliseconds')),
+    figure('Load', 'Engine load', (f) => f.load === undefined ? count()
+        : plain((f.load / 10).toFixed(1) + '%', (f.load / 10).toFixed(1) + ' percent of one core')),
+    figure('Longest', 'Longest engine pass', (f) => f.peak === undefined ? count()
+        : plain((f.peak / 1000).toFixed(1) + ' ms', (f.peak / 1000).toFixed(1) + ' milliseconds')),
     figure('All up', 'Sent since Movestar started', (f) => amount(f.tu)),
     figure('All down', 'Received since Movestar started', (f) => amount(f.td))
 ];

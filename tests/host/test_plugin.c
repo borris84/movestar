@@ -91,6 +91,46 @@ int main(void) {
     set("mute", "0");
     CHECK(strcmp(field("mu"), "0") == 0);
 
+    /* processing settings are acknowledged once taken, bad ones not at all */
+    const char *chain = "0,0,0,120,0,1000,0,1,3000,0,0,-20,3,10,150,0,0,-18,20,0,-3";
+    char proc[600];
+    CHECK(strcmp(field("prc"), "0") == 0);
+    snprintf(proc, sizeof(proc), "31|%s|%s|0,-10|1", chain, chain);
+    set("proc", proc);
+    wait_for("prc", "31");
+    const char *wrong[] = {"", "32", "32|", "32|1|2|3|4", "0|"};
+    for (int i = 0; i < 5; i++) set("proc", wrong[i]);
+    snprintf(proc, sizeof(proc), "0|%s|%s|0,-10|1", chain, chain);
+    set("proc", proc);
+    usleep(50000);
+    CHECK(strcmp(field("prc"), "31") == 0);
+
+    /* the sidetone gate: only when on, and headphones reported steadily */
+    snprintf(proc, sizeof(proc), "33|%s|%s|1,-10|1", chain, chain);
+    set("proc", proc);
+    wait_for("prc", "33");
+    const struct { const char *state; int open; } gate[] = {
+        {"0,0,1", 0}, {"0,0", 0}, {"0,0,x", 0}, {"0,0,0", 1}, {"0,0,1", 0}};
+    for (int g = 0; g < 5; g++) {
+        for (int i = 0; i < 20; i++) { /* 1.2 s, with reports every 60 ms */
+            set("host_state", gate[g].state);
+            for (int b = 0; b < 20; b++) api->render_block(inst, out, 128);
+        }
+        CHECK(atoi(field("sg")) == gate[g].open);
+    }
+    /* it waits for the jack report to settle, closes at once, and closes if
+     * the UI goes quiet */
+    set("host_state", "0,0,0");
+    for (int b = 0; b < 100; b++) api->render_block(inst, out, 128); /* 290 ms */
+    CHECK(strcmp(field("sg"), "0") == 0);
+    for (int i = 0; i < 12; i++) {
+        set("host_state", "0,0,0");
+        for (int b = 0; b < 40; b++) api->render_block(inst, out, 128);
+    }
+    CHECK(strcmp(field("sg"), "1") == 0);
+    for (int b = 0; b < 200; b++) api->render_block(inst, out, 128); /* 580 ms silence */
+    CHECK(strcmp(field("sg"), "0") == 0);
+
     /* downloads and writes report back by id; here the module folder cannot
      * be written to and there is no curl */
     CHECK(strcmp(field("dbs"), "0") == 0);
@@ -128,15 +168,15 @@ int main(void) {
 
     /* settings arrive in one write and are acknowledged by revision */
     CHECK(strcmp(field("cfg"), "0") == 0 && strcmp(field("codec"), "") == 0);
-    set("config", "7|0|1,-15,2,-25|g722,ulaw");
+    set("config", "7|0,-6|1,-15,2,-25|g722,ulaw");
     CHECK(strcmp(field("cfg"), "7") == 0);
-    const char *bad[] = {"", "8", "8|1|0,-20,0,-20|", "8|1|0,-20,0,-20|nope", "8|1|0|ulaw",
-                         "x|1|0,-20,0,-20|ulaw"};
+    const char *bad[] = {"", "8", "8|1,0|0,-20,0,-20|", "8|1,0|0,-20,0,-20|nope", "8|1,0|0|ulaw",
+                         "x|1,0|0,-20,0,-20|ulaw", "8|1|0,-20,0,-20|ulaw"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         set("config", bad[i]);
         CHECK(strcmp(field("cfg"), "7") == 0);
     }
-    set("config", "9|1|99,500,-3,0|ulaw"); /* out of range: defaults */
+    set("config", "9|99,99|99,500,-3,0|ulaw"); /* out of range: defaults */
     CHECK(strcmp(field("cfg"), "9") == 0);
 
     /* a failing login is reported, and nothing keys */

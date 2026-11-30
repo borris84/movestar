@@ -34,6 +34,9 @@
         "Sample: where am I",
         "Mute: silence node",
         "Undo: reconnect",
+        "+ and -: volume",
+        "Knobs: touch to",
+        "hear, turn to set",
         "Steps: saved nodes",
         "Copy: add favorite",
         "Back: previous menu,",
@@ -43,6 +46,68 @@
         "",
         "Link in the menu",
         "reaches these too."
+      ]
+    },
+    {
+      "title": "Knobs",
+      "lines": [
+        "Touch a knob to hear",
+        "what it sets.",
+        "",
+        "Usually:",
+        "1 Volume",
+        "2 Microphone gain",
+        "3 Sidetone level",
+        "4 Background cut",
+        "5 Cue sound level",
+        "6 Mic noise removal",
+        "7 Incoming noise",
+        "  removal",
+        "8 Mic compressor",
+        "",
+        "On an audio screen",
+        "the knobs set that",
+        "screen, top to",
+        "bottom."
+      ]
+    },
+    {
+      "title": "Audio",
+      "lines": [
+        "In Audio, click an",
+        "item to turn it on",
+        "or off, or to adjust",
+        "it with the wheel.",
+        "Click again or Back",
+        "when done.",
+        "",
+        "Microphone: noise",
+        "removal, gain, EQ,",
+        "compressor. A limiter",
+        "is always on.",
+        "",
+        "Incoming: noise",
+        "removal, automatic",
+        "gain, gain, EQ,",
+        "compressor, limiter.",
+        "",
+        "TX quiet silences",
+        "the node while you",
+        "talk on the speaker."
+      ]
+    },
+    {
+      "title": "Sidetone",
+      "lines": [
+        "Hear yourself while",
+        "talking, as the node",
+        "gets it. Muted when",
+        "the built-in speaker",
+        "is in use.",
+        "",
+        "Speakers on the",
+        "output socket can",
+        "still feed back."
       ]
     },
     {

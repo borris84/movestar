@@ -58,6 +58,11 @@
 #define LOG_LINES 64
 #define DTMF_QUEUE 32
 #define STATS_MS 250
+#define LOAD_WINDOW_MS 2000
+#define PROC_QUEUE 4
+#define SIDE_SAMPLES 4096
+#define SIDE_PREBUFFER 441 /* 10 ms, to ride out the engine's 5 ms rhythm */
+#define FLUSH_PASSES 3     /* 20 ms of silence each, after a received over */
 #define IP_UDP_HEADERS 28
 
 typedef struct {
@@ -128,6 +133,18 @@ struct mv_engine {
     uint64_t audio_up, audio_down, total_up, total_down, tx_total_frames;
     uint8_t datagram[MV_IAX_MAX_DATAGRAM];
 
+    /* optional processing and sidetone */
+    mv_ring_t proc, side;
+    mv_proc_cfg_t proc_store[PROC_QUEUE];
+    int16_t side_store[SIDE_SAMPLES];
+    int side_playing; /* audio callback only */
+    /* engine thread only */
+    mv_chain_t *tx_chain, *rx_chain;
+    mv_resampler_t *side_from8, *side_from16, *side_out;
+    int sidetone;
+    uint64_t cpu_mark_us, wall_mark_ms, call_cpu_us;
+    int load_permille, busiest_permille, peak_us;
+
     /* engine thread only */
     mv_iax_t iax;
     int sock;
@@ -186,6 +203,13 @@ static void elog(mv_engine_t *e, const char *fmt, ...) {
     vsnprintf(line.text, sizeof(line.text), fmt, ap);
     va_end(ap);
     mv_ring_write(&e->logs, &line, 1);
+}
+
+/* CPU time this thread has used, in microseconds. */
+static uint64_t cpu_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
 static void flush_logs(mv_engine_t *e) {
@@ -410,6 +434,15 @@ static void publish_stats(mv_engine_t *e, uint64_t now) {
     if (e->ready_since) s->seconds = (int)((now - e->ready_since) / 1000);
     else s->seconds = e->stats_buf[next ^ 1u].seconds; /* the last connection's */
     s->tx_seconds = (int)(e->tx_total_frames / 50);
+    uint64_t cpu = cpu_us();
+    if (now >= e->wall_mark_ms + LOAD_WINDOW_MS) { /* microseconds per ms: permille */
+        e->load_permille = (int)((cpu - e->cpu_mark_us) / (now - e->wall_mark_ms));
+        if (e->load_permille > e->busiest_permille) e->busiest_permille = e->load_permille;
+        e->cpu_mark_us = cpu;
+        e->wall_mark_ms = now;
+    }
+    s->load_permille = e->load_permille;
+    s->peak_us = e->peak_us;
     atomic_store(&e->stats_active, next);
     e->stats_at = now;
 }
@@ -436,6 +469,14 @@ static void call_ended(mv_engine_t *e) {
          e->iax.reason, e->iax.failed, e->iax.tx_packets, e->iax.rx_packets,
          e->iax.retransmits, e->tx_frames, e->rx_frames, e->jitter.late, e->jitter.concealed,
          e->jitter.skipped);
+    uint64_t connected_ms = e->ready_since ? now_ms() - e->ready_since : 0;
+    if (connected_ms) {
+        int average = (int)((cpu_us() - e->call_cpu_us) / connected_ms);
+        elog(e, "engine load: average %d.%d%%, busiest 2 s %d.%d%% of one core; "
+                "longest pass %d.%d ms",
+             average / 10, average % 10, e->busiest_permille / 10, e->busiest_permille % 10,
+             e->peak_us / 1000, e->peak_us / 100 % 10);
+    }
     e->status.failed = e->iax.failed;
     close_call(e);
     set_link(e, MV_LINK_IDLE, e->iax.reason);
@@ -533,6 +574,8 @@ static void place_call(mv_engine_t *e, mv_dial_info_t *info, uint16_t source_cal
     e->status.codec = codec;
     mv_codec_reset(e->codecs_ready[codec]);
     mv_jitter_init(&e->jitter);
+    mv_chain_restart(e->rx_chain);
+    e->peak_us = 0;
     mv_resampler_reset(e->rx_from16);
     mv_resampler_reset(e->rx_from8);
     mv_resampler_reset(e->rx_out);
@@ -583,6 +626,28 @@ static void take_result(mv_engine_t *e) {
     for (size_t i = 0; i < sizeof(info.token); i++) wipe[i] = 0;
 }
 
+/* Sidetone: exactly what goes to the encoder, brought up to the Move's rate. */
+static void monitor(mv_engine_t *e, const float *x, size_t n) {
+    int rate = mv_codec_info((mv_codec_id_t)e->codec)->rate;
+    float work[MV_BLOCK_MAX * 12 + 2], out[MV_BLOCK_MAX * 12 + 2];
+    int16_t pcm[MV_BLOCK_MAX * 12 + 2];
+    for (size_t at = 0; at < n; at += MV_BLOCK_MAX) {
+        size_t c = n - at < MV_BLOCK_MAX ? n - at : MV_BLOCK_MAX, got = c;
+        const float *at48 = x + at;
+        if (rate != WORK_RATE) {
+            got = mv_resampler_process(rate == 16000 ? e->side_from16 : e->side_from8, x + at, c,
+                                       work);
+            at48 = work;
+        }
+        size_t m = mv_resampler_process(e->side_out, at48, got, out);
+        for (size_t i = 0; i < m; i++) {
+            float v = out[i] > 32767.0f ? 32767.0f : out[i] < -32768.0f ? -32768.0f : out[i];
+            pcm[i] = (int16_t)lrintf(v);
+        }
+        mv_ring_write(&e->side, pcm, (uint32_t)m);
+    }
+}
+
 /* The mic chain's last stages: limit at the codec's rate, cut into frames,
  * encode and send. */
 static void send_audio(mv_engine_t *e, float *x, size_t n, uint64_t now) {
@@ -593,6 +658,7 @@ static void send_audio(mv_engine_t *e, float *x, size_t n, uint64_t now) {
         /* last guard: nothing above the ceiling reaches the encoder */
         if (v > e->ceiling) v = e->ceiling;
         if (v < -e->ceiling) v = -e->ceiling;
+        x[i] = v;
         e->tx_pending[e->tx_fill++] = (int16_t)lrintf(v);
         if (e->tx_fill < ci->frame) continue;
         uint8_t payload[MV_CODEC_MAX_PAYLOAD];
@@ -607,6 +673,7 @@ static void send_audio(mv_engine_t *e, float *x, size_t n, uint64_t now) {
         e->over_frames++;
         e->tx_fill = 0;
     }
+    if (e->sidetone) monitor(e, x, n);
 }
 
 static mv_resampler_t *decimator(mv_engine_t *e) {
@@ -630,7 +697,7 @@ static void push_work(mv_engine_t *e, float *x, size_t n, uint64_t now) {
 static void push_mic(mv_engine_t *e, const float *x, size_t n, uint64_t now) {
     float work[MV_BLOCK_MAX * 2];
     size_t got = mv_resampler_process(e->tx_in, x, n, work);
-    /* gain, EQ, compression and noise removal will sit here, at 48 kHz */
+    mv_chain_process(e->tx_chain, work, got);
     push_work(e, work, got, now);
 }
 
@@ -641,6 +708,13 @@ static void finish_over(mv_engine_t *e, uint64_t now, int why) {
         size_t c = tail < MV_BLOCK_MAX ? tail : MV_BLOCK_MAX;
         push_mic(e, zero, c, now);
         tail -= c;
+    }
+    for (size_t lag = mv_chain_latency(e->tx_chain); lag;) {
+        float z[MV_BLOCK_MAX] = {0};
+        size_t c = lag < MV_BLOCK_MAX ? lag : MV_BLOCK_MAX;
+        mv_chain_process(e->tx_chain, z, c);
+        push_work(e, z, c, now);
+        lag -= c;
     }
     mv_resampler_t *d = decimator(e);
     for (size_t tail = d ? mv_resampler_tail(d) : 0; tail;) {
@@ -681,6 +755,10 @@ static void transmit(mv_engine_t *e, uint64_t now) {
             mv_resampler_reset(e->tx_in);
             mv_resampler_reset(e->tx_to16);
             mv_resampler_reset(e->tx_to8);
+            mv_resampler_reset(e->side_from8);
+            mv_resampler_reset(e->side_from16);
+            mv_resampler_reset(e->side_out);
+            mv_chain_restart(e->tx_chain);
             mv_limiter_reset(&e->limiter);
             elog(e, "transmit started");
             mv_iax_key(&e->iax, now);
@@ -695,16 +773,16 @@ static void transmit(mv_engine_t *e, uint64_t now) {
 static void speak_chunk(mv_engine_t *e, const float *x, size_t n) {
     int rate = mv_codec_info((mv_codec_id_t)e->codec)->rate;
     float work[CHUNK * 6 + 2];
-    const float *at48 = x;
     size_t got = n;
     if (rate != WORK_RATE) {
         mv_resampler_t *up = rate == 16000 ? e->rx_from16 : e->rx_from8;
         got = mv_resampler_process(up, x, n, work);
-        at48 = work;
+    } else {
+        memcpy(work, x, n * sizeof(float));
     }
-    /* AGC, noise removal, EQ and compression will sit here, at 48 kHz */
+    mv_chain_process(e->rx_chain, work, got);
     float out[CHUNK * 6 + 2];
-    size_t m = mv_resampler_process(e->rx_out, at48, got, out);
+    size_t m = mv_resampler_process(e->rx_out, work, got, out);
     int16_t pcm[CHUNK * 6 + 2];
     for (size_t i = 0; i < m; i++) {
         float v = out[i] > 32767.0f ? 32767.0f : out[i] < -32768.0f ? -32768.0f : out[i];
@@ -735,7 +813,7 @@ static void play(mv_engine_t *e, uint64_t now) {
                 /* let the end of the over out of the filters */
                 int rate = mv_codec_info((mv_codec_id_t)e->codec)->rate;
                 memset(pcm, 0, sizeof(int16_t) * 1024);
-                speak(e, pcm, (size_t)rate / 50);
+                for (int i = 0; i < FLUSH_PASSES; i++) speak(e, pcm, (size_t)rate / 50);
                 e->playing = 0;
             }
             return;
@@ -746,6 +824,15 @@ static void play(mv_engine_t *e, uint64_t now) {
         if (!n) continue;
         speak(e, pcm, n);
         e->playing = 1;
+    }
+}
+
+static void take_settings(mv_engine_t *e) {
+    mv_proc_cfg_t cfg;
+    while (mv_ring_read(&e->proc, &cfg, 1)) {
+        mv_chain_configure(e->tx_chain, &cfg.tx);
+        mv_chain_configure(e->rx_chain, &cfg.rx);
+        e->sidetone = cfg.sidetone_on;
     }
 }
 
@@ -817,6 +904,8 @@ static void *engine_main(void *arg) {
             nanosleep(&ts, NULL);
         }
 
+        uint64_t busy_from = cpu_us();
+        take_settings(e);
         uint64_t c = atomic_load(&e->command);
         if (c != command) {
             command = c;
@@ -845,7 +934,9 @@ static void *engine_main(void *arg) {
             e->status.ready = ready;
             e->status_dirty = 1;
             if (ready) {
-                e->ready_since = now;
+                e->ready_since = e->wall_mark_ms = now;
+                e->call_cpu_us = e->cpu_mark_us = cpu_us();
+                e->load_permille = e->busiest_permille = 0;
                 elog(e, "connected to %s using %s", e->status.node,
                      mv_codec_info((mv_codec_id_t)e->codec)->label);
                 if (pthread_mutex_trylock(&e->job_lock) == 0) {
@@ -876,6 +967,8 @@ static void *engine_main(void *arg) {
             publish(e);
         }
         atomic_store(&e->ready, ready);
+        int busy = (int)(cpu_us() - busy_from);
+        if (ready && busy > e->peak_us) e->peak_us = busy;
     }
     hang_up_now(e);
     publish(e);
@@ -894,6 +987,8 @@ mv_engine_t *mv_engine_create(const char *module_dir, void (*log)(const char *ms
     mv_ring_init(&e->speaker, e->speaker_store, sizeof(int16_t), SPEAKER_SAMPLES);
     mv_ring_init(&e->logs, e->log_store, sizeof(log_line_t), LOG_LINES);
     mv_ring_init(&e->dtmf, e->dtmf_store, sizeof(char), DTMF_QUEUE);
+    mv_ring_init(&e->proc, e->proc_store, sizeof(mv_proc_cfg_t), PROC_QUEUE);
+    mv_ring_init(&e->side, e->side_store, sizeof(int16_t), SIDE_SAMPLES);
     mv_board_init(&e->links, e->links_text, sizeof(e->links_text));
     mv_board_init(&e->who, e->who_text, sizeof(e->who_text));
     e->stats_buf[0].rtt_ms = e->stats_buf[1].rtt_ms = -1;
@@ -912,7 +1007,13 @@ mv_engine_t *mv_engine_create(const char *module_dir, void (*log)(const char *ms
     e->rx_from16 = mv_resampler_create(16000, WORK_RATE, WIDE_PASS, WIDE_STOP);
     e->rx_from8 = mv_resampler_create(8000, WORK_RATE, NARROW_PASS, NARROW_STOP);
     e->rx_out = mv_resampler_create(WORK_RATE, MOVE_RATE, FULL_PASS, FULL_STOP);
-    int have = e->tx_in && e->tx_to16 && e->tx_to8 && e->rx_from16 && e->rx_from8 && e->rx_out;
+    e->side_from16 = mv_resampler_create(16000, WORK_RATE, WIDE_PASS, WIDE_STOP);
+    e->side_from8 = mv_resampler_create(8000, WORK_RATE, NARROW_PASS, NARROW_STOP);
+    e->side_out = mv_resampler_create(WORK_RATE, MOVE_RATE, FULL_PASS, FULL_STOP);
+    e->tx_chain = mv_chain_create();
+    e->rx_chain = mv_chain_create();
+    int have = e->tx_in && e->tx_to16 && e->tx_to8 && e->rx_from16 && e->rx_from8 && e->rx_out &&
+               e->side_from16 && e->side_from8 && e->side_out && e->tx_chain && e->rx_chain;
     for (int i = 0; i < MV_CODEC_COUNT; i++) {
         e->codecs_ready[i] = mv_codec_create((mv_codec_id_t)i);
         have = have && e->codecs_ready[i];
@@ -954,6 +1055,11 @@ void mv_engine_destroy(mv_engine_t *e) {
     mv_resampler_destroy(e->rx_from16);
     mv_resampler_destroy(e->rx_from8);
     mv_resampler_destroy(e->rx_out);
+    mv_resampler_destroy(e->side_from16);
+    mv_resampler_destroy(e->side_from8);
+    mv_resampler_destroy(e->side_out);
+    mv_chain_destroy(e->tx_chain);
+    mv_chain_destroy(e->rx_chain);
     for (int i = 0; i < MV_CODEC_COUNT; i++) mv_codec_destroy(e->codecs_ready[i]);
     pthread_mutex_destroy(&e->job_lock);
     memset(&e->result, 0, sizeof(e->result));
@@ -991,6 +1097,27 @@ void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames) {
 void mv_engine_mic_end(mv_engine_t *e, int why) {
     mic_block_t b = {{0}, 0, 1, (uint16_t)why};
     mv_ring_write(&e->mic, &b, 1);
+}
+
+int mv_engine_set_proc(mv_engine_t *e, const mv_proc_cfg_t *cfg) {
+    return (int)mv_ring_write(&e->proc, cfg, 1);
+}
+
+int mv_engine_sidetone(mv_engine_t *e, int16_t *mono, int frames, int listen) {
+    uint32_t waiting = mv_ring_count(&e->side);
+    if (!listen) {
+        int16_t drop[MV_BLOCK_MAX];
+        while (mv_ring_read(&e->side, drop, MV_BLOCK_MAX)) {
+        }
+        e->side_playing = 0;
+        return 0;
+    }
+    if (waiting < (uint32_t)(e->side_playing ? frames : SIDE_PREBUFFER)) {
+        e->side_playing = 0; /* ran dry: gather a little again */
+        return 0;
+    }
+    e->side_playing = 1;
+    return (int)mv_ring_read(&e->side, mono, (uint32_t)frames);
 }
 
 void mv_engine_dtmf(mv_engine_t *e, char digit) {

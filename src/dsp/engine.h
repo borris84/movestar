@@ -6,6 +6,7 @@
 #ifndef MV_ENGINE_H
 #define MV_ENGINE_H
 
+#include "chain.h"
 #include "codec.h"
 
 #include <stddef.h>
@@ -47,6 +48,8 @@ typedef struct {
     unsigned late, lost, skipped;
     int rtt_ms;                    /* -1: not measured yet */
     int seconds, tx_seconds;       /* of this connection */
+    int load_permille; /* share of one core the engine used, over about 2 s */
+    int peak_us;       /* its longest pass in this connection */
 } mv_stats_t;
 
 typedef enum {
@@ -79,6 +82,13 @@ void mv_engine_disconnect(mv_engine_t *e);
  * (why: an mv_release_t, for the log). */
 void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames);
 void mv_engine_mic_end(mv_engine_t *e, int why);
+/* audio. The processing settings. Returns 0 if the engine has not yet taken the
+ * previous ones; try again. */
+int mv_engine_set_proc(mv_engine_t *e, const mv_proc_cfg_t *cfg);
+/* audio. The user's own transmit audio as the node gets it, for monitoring.
+ * With listen, fills mono and returns frames, or 0 while none is ready; without,
+ * discards what is waiting. */
+int mv_engine_sidetone(mv_engine_t *e, int16_t *mono, int frames, int listen);
 /* audio. Send a DTMF digit (0-9, *, #, A-D) to the connected node. */
 void mv_engine_dtmf(mv_engine_t *e, char digit);
 /* audio. Ask every linked node whether its radio is keyed; id is nonzero. */

@@ -22,6 +22,7 @@ failures = []
 # Builds the test client inside the Linux build container.
 COMPILE = """set -euo pipefail
 OPUS="$(./scripts/deps.sh)"
+RNN="$(./scripts/deps.sh "" rnnoise)"
 O=build/net/obj
 mkdir -p $O
 for f in third_party/gsm/src/*.c; do
@@ -32,12 +33,13 @@ for f in third_party/g722/*.c; do
 done
 SRC=""
 for n in plugin engine ptt cue iax2 md5 ulaw jitter limiter resample resolve choice codec adpcm \\
-    store appauth json childproc; do
+    store appauth json childproc chain levels; do
   SRC="$SRC src/dsp/$n.c"
 done
 gcc -std=gnu11 -O2 -g -Wall -Wextra -Werror -Isrc/dsp -isystem third_party/g722 \\
-  -isystem third_party/gsm/inc -isystem $OPUS/include/opus tests/net/client.c \\
-  tests/host/fake_dialer.c $SRC $O/*.o $OPUS/lib/libopus.a -o build/net/client \\
+  -isystem third_party/gsm/inc -isystem $OPUS/include/opus -isystem $RNN/include \\
+  tests/net/client.c tests/host/fake_dialer.c $SRC $O/*.o $OPUS/lib/libopus.a \\
+  $RNN/lib/librnnoise.a -o build/net/client \\
   -lpthread -lm -lresolv
 """
 
@@ -61,14 +63,15 @@ def check(name, ok, detail=""):
 
 class Client:
     revision = 0
+    volume = 0
 
-    def __init__(self, ip, token=TOKEN):
-        sh("docker", "rm", "-f", CLIENT, check=False)
+    def __init__(self, ip, token=TOKEN, name=CLIENT, call="N0CALL"):
+        sh("docker", "rm", "-f", name, check=False)
         self.log = open(os.path.join(OUT, "client.log"), "a")
         self.p = subprocess.Popen(
-            ["docker", "run", "-i", "--rm", "--name", CLIENT, "--network", NET,
+            ["docker", "run", "-i", "--rm", "--name", name, "--network", NET,
              "-e", f"MV_TEST_NODE_HOST={ip}", "-e", "MV_TEST_NODE_PORT=4569",
-             "-e", f"MV_TEST_TOKEN={token}", "-e", "MV_TEST_CALL=N0CALL",
+             "-e", f"MV_TEST_TOKEN={token}", "-e", f"MV_TEST_CALL={call}",
              "-v", f"{OUT}:/out", "movestar-builder", "/out/client"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
 
@@ -86,7 +89,19 @@ class Client:
     def config(self, codecs):
         """Codec list in priority order; key sounds on, end sound off."""
         Client.revision += 1
-        return self.cmd(f"config {Client.revision}|1|0,-20,2,-20|{codecs}")
+        return self.cmd(f"config {Client.revision}|12,{self.volume}|0,-20,2,-20|{codecs}")
+
+    def proc(self, tx=None, rx=None, side=0, duck=1):
+        """Processing settings; tx and rx override fields of an all-off chain."""
+        def chain(changes):
+            c = dict(denoise=0, gain=0, eq=0, lf=120, lg=0, mf=1000, mg=0, mq=1, hf=3000, hg=0,
+                     comp=0, th=-20, ratio=3, att=10, rel=150, mk=0, agc=0, agct=-18, agcm=20,
+                     lim=0, ceil=-3)
+            c.update(changes or {})
+            return ",".join(str(v) for v in c.values())
+        Client.revision += 1
+        s = self.cmd(f"proc {Client.revision}|{chain(tx)}|{chain(rx)}|{side},-6|{duck}")
+        return self.cmd("run 100") if s.get("prc") == str(Client.revision) else s
 
     def until(self, pred, seconds):
         end = time.time() + seconds
@@ -175,6 +190,7 @@ def main():
                 break
             time.sleep(1)
         link_tests(ip)
+        processing_tests(ip)
         codec_tests(ip)
     finally:
         with open(os.path.join(OUT, "node.log"), "w") as f:
@@ -327,6 +343,220 @@ def link_tests(ip):
     check("figures stay readable afterwards, and in the totals",
           int(kept["au"]) == up and int(kept["tu"]) == int(kept["wu"]),
           f"{kept['au']} {kept['tu']} {kept['wu']}")
+    c.close()
+
+
+def db(ratio):
+    return 20 * math.log10(max(ratio, 1e-9))
+
+
+def processing_tests(ip):
+    print("processing, as the node receives it (SLIN16)")
+    c = Client(ip)
+    c.config("slin16")
+    c.cmd("connect 1999")
+    s = c.until(lambda s: s.get("ready") == "1", 30)
+    check("connects", s.get("ready") == "1", s.get("msg"))
+    c.cmd("run 4000")
+    key = [2000]
+
+    def over(tag, hz=700, amp=2000, noise=0):
+        key[0] += 1
+        c.cmd(f"noise {noise}")
+        c.cmd(f"mic {hz} {amp}")
+        path = os.path.join(OUT, f"{tag}.sln16")
+        if os.path.exists(path):
+            os.remove(path)
+        chan = link_channel()
+        ast(f"mixmonitor start {chan} /out/{tag}.mix.wav,r(/out/{tag}.sln16)")
+        c.cmd(f"key {key[0]}")
+        c.cmd("run 3200")
+        c.cmd("key 0")
+        c.cmd("run 900")
+        ast(f"mixmonitor stop {chan}")
+        c.cmd("run 300")
+        c.cmd("noise 0")
+        return samples(path)
+
+    def settled(x):
+        """Level (RMS) in the middle of the over, and the peak of all of it."""
+        loud = loud_span(x, 16000, 30)
+        mid = loud[16000: 16000 * 5 // 2]
+        rms = math.sqrt(sum(v * v for v in mid) / max(len(mid), 1))
+        return rms, max((abs(v) for v in x), default=0), len(loud) / 16000
+
+    c.proc()
+    plain, _, _ = settled(over("p_plain"))
+    c.proc(tx=dict(gain=12))
+    rms, _, _ = settled(over("p_gain"))
+    check("microphone gain +12 dB", abs(db(rms / plain) - 12) < 0.3, f"{db(rms / plain):+.2f} dB")
+    c.proc(tx=dict(eq=1, mf=700, mg=-12, mq=2))
+    rms, _, _ = settled(over("p_eq"))
+    check("equaliser cuts 12 dB at 700 Hz", abs(db(rms / plain) + 12) < 0.4,
+          f"{db(rms / plain):+.2f} dB")
+    c.proc(tx=dict(comp=1, th=-40, ratio=4))
+    rms, _, _ = settled(over("p_comp", amp=8000))
+    c.proc()
+    loud, _, _ = settled(over("p_loud", amp=8000))
+    check("compressor reduces a loud tone", -23 < db(rms / loud) < -18,
+          f"{db(rms / loud):+.2f} dB (expected about -21)")
+    c.proc(tx=dict(gain=30, eq=1, lg=15, mg=15, hg=15, comp=1, mk=24))
+    x = over("p_max", amp=30000)
+    peak = db(max(abs(v) for v in x) / 32768)
+    check("everything turned up: still never above -5 dBFS", peak <= -4.99, f"{peak:.2f} dBFS")
+
+    c.proc()
+    rms, _, _ = settled(over("p_noise", amp=0, noise=3000))
+    c.proc(tx=dict(denoise=1))
+    quiet, _, _ = settled(over("p_denoise", amp=0, noise=3000))
+    check("noise removal takes steady noise out", db(quiet / rms) < -25,
+          f"{db(quiet / rms):+.1f} dB")
+    _, _, seconds = settled(over("p_tail", hz=300, amp=12000))
+    check("a whole over arrives with noise removal on", 2.8 < seconds, f"{seconds:.2f} s")
+
+    print("incoming audio")
+
+    def listen():
+        c.cmd("run 5000")
+        c.cmd("rec /out/speaker.raw")
+        ast("rpt playback 1999 /out/t440")
+        for _ in range(48):
+            c.cmd("run 250")
+        c.cmd("rec off")
+        x = samples(os.path.join(OUT, "speaker.raw"))
+        return max((tone_level(x[i:i + 22050], 440, 44100)
+                    for i in range(0, len(x) - 22050 + 1, 11025)), default=0.0)
+
+    c.proc()
+    plain = listen()
+    c.proc(rx=dict(gain=-12))
+    level = listen()
+    check("incoming gain -12 dB", abs(db(level / plain) + 12) < 0.4, f"{db(level / plain):+.2f} dB")
+    c.proc(rx=dict(agc=1, agct=-30))
+    level = listen()
+    heard = db(level / math.sqrt(2) / 32768)
+    check("automatic gain brings it to the target", -33 < heard < -27,
+          f"{heard:.1f} dBFS RMS for a target of -30")
+    c.proc(rx=dict(gain=20, lim=1, ceil=-10))
+    level = listen()
+    check("incoming limiter holds its ceiling", db(level / 32768) < -9.5,
+          f"{db(level / 32768):.1f} dBFS")
+    c.proc()
+    c.volume = -20
+    c.config("slin16")
+    level = listen()
+    check("volume -20 dB", abs(db(level / plain) + 20) < 0.4, f"{db(level / plain):+.2f} dB")
+    c.volume = 0
+    c.config("slin16")
+
+    print("sidetone and quiet while talking")
+
+    def while_keyed(hz=700):
+        key[0] += 1
+        c.cmd("run 6000")
+        c.cmd("mic 700 0")
+        c.cmd(f"key {key[0]}")
+        c.cmd("run 1500")
+        c.cmd("rec /out/speaker.raw")
+        c.cmd(f"mic {hz} 12000")
+        c.cmd("run 1000")
+        c.cmd("rec off")
+        c.cmd("key 0")
+        c.cmd("run 600")
+        return samples(os.path.join(OUT, "speaker.raw"))
+
+    c.proc(side=1)
+    c.cmd("speaker 0")
+    c.cmd("run 1500")
+    x = while_keyed()
+    onset = next((i for i, v in enumerate(x) if abs(v) > 1000), None)
+    level = tone_level(x[22050:], 700, 44100)
+    check("sidetone: own voice in the headphones", 3500 < level < 8000, f"{level:.0f}")
+    check("sidetone delay is small", onset is not None and onset < 44100 * 60 // 1000,
+          f"{onset * 1000 / 44100 if onset is not None else -1:.0f} ms")
+    c.proc(tx=dict(denoise=1), side=1)
+    x = while_keyed()
+    onset = next((i for i, v in enumerate(x) if abs(v) > 300), None)
+    print(f"  note sidetone delay with noise removal on: "
+          f"{onset * 1000 / 44100 if onset is not None else -1:.0f} ms")
+    c.proc(side=1)
+    c.cmd("speaker 1")
+    x = while_keyed()
+    check("no sidetone on the speaker", max((abs(v) for v in x), default=0) < 30,
+          f"peak {max(abs(v) for v in x)}")
+    c.proc()
+    c.cmd("speaker 0")
+    c.cmd("run 1500")
+    x = while_keyed()
+    check("no sidetone when off", max(abs(v) for v in x) < 30, f"peak {max(abs(v) for v in x)}")
+
+    # Someone else talks through the node while we do: does it reach us, and is
+    # it silenced when we are on the speaker?
+    other = Client(ip, name=CLIENT + "-other", call="N0TALK")
+    other.config("ulaw")
+    other.cmd("connect 1999")
+    s = other.until(lambda s: s.get("ready") == "1", 30)
+    check("a second app user connects", s.get("ready") == "1", s.get("msg"))
+
+    def both(a, b):
+        """Commands to the two clients, running at the same time."""
+        for peer, line in ((c, a), (other, b)):
+            peer.p.stdin.write(line + "\n")
+            peer.p.stdin.flush()
+        c.p.stdout.readline()
+        other.p.stdout.readline()
+
+    def doubled():
+        """What we hear while we and the other user are both transmitting."""
+        key[0] += 1
+        c.cmd("mic 700 0")
+        both("run 7000", "run 7000")
+        other.cmd("mic 440 12000")
+        other.cmd(f"key {key[0]}")
+        c.cmd(f"key {key[0]}")
+        both("run 2000", "run 2000")
+        c.cmd("rec /out/speaker.raw")
+        both("run 1500", "run 1500")
+        c.cmd("rec off")
+        c.cmd("key 0")
+        other.cmd("key 0")
+        both("run 600", "run 600")
+        return samples(os.path.join(OUT, "speaker.raw"))
+
+    c.proc()
+    c.cmd("speaker 0")
+    x = doubled()
+    heard = tone_level(x[11025:55125], 440, 44100) if len(x) > 55125 else 0
+    print(f"  note app_rpt sends us another user's audio while we transmit: "
+          f"{'yes' if heard > 1000 else 'no'} ({heard:.0f})")
+    if heard > 1000:
+        c.cmd("speaker 1")
+        peak = max(abs(v) for v in doubled())
+        check("speaker: the node is silent while talking", peak < 30, f"peak {peak}")
+        c.proc(duck=0)
+        x = doubled()
+        still = tone_level(x[11025:55125], 440, 44100)
+        check("unless that is switched off", still > 1000, f"{still:.0f}")
+    other.cmd("disconnect")
+    other.cmd("run 1000")
+    other.close()
+    c.cmd("speaker 1")
+
+    c.proc(tx=dict(denoise=1, eq=1, comp=1), rx=dict(denoise=1, agc=1, eq=1, comp=1, lim=1))
+    ast("rpt playback 1999 /out/t440")
+    c.cmd("key 9000")
+    c.cmd("run 4000")
+    stats = dict(kv.split("=") for kv in c.get("stats").split(";"))
+    c.cmd("key 0")
+    c.cmd("run 1000")
+    print(f"  note everything on, in this container: load {int(stats['load']) / 10}% of one "
+          f"core, longest pass {int(stats['peak']) / 1000} ms")
+    check("reports its processing load", 0 < int(stats["load"]) < 500, stats["load"])
+    c.cmd("disconnect")
+    c.cmd("run 1000")
+    log = open(os.path.join(OUT, "client.log")).read()
+    line = [l for l in log.splitlines() if "engine load:" in l][-1].split("movestar: ")[-1]
+    check("logs the load of the call", "average" in line and "busiest" in line, line)
     c.close()
 
 

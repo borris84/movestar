@@ -6,7 +6,8 @@ keeps running in the background.
 Status 2026-11-29: Phases 0, 1 and 2 are complete, except that Opus has not been
 tried against a node; see `docs/PHASE2-RESULTS.md`. Phase 3 passed live testing
 (`docs/PHASE3-RESULTS.md`). Phase 4 passed live testing
-(`docs/PHASE4-RESULTS.md`). Everything still marked
+(`docs/PHASE4-RESULTS.md`). Phase 5 was reported good in live use
+(`docs/PHASE5-RESULTS.md`). Everything still marked
 **[VERIFY]** needs a hardware or live-network test before code depends on it.
 
 ---
@@ -38,7 +39,8 @@ because they affect the design.
    doesn't send a link's audio back to it while the link is transmitting.
    Movestar will never block receive while transmitting (true full-duplex
    audio path), but most nodes won't send you anything during your own
-   transmission. **Accepted.**
+   transmission. **Accepted.** Measured later on a local ASL3 node: another
+   user's audio does reach us while we transmit; our own does not.
 4. **Connected-node lists come over the link.** The node sends `L T2000,R2001,…`
    text frames: right after connect, every 30 s, and within ~250 ms of a link
    being added. That gives the Connected Nodes view and the
@@ -529,7 +531,7 @@ copied in. The asl-client-examples are a protocol reference only.
 | **2 Audio core (done; Opus untested on a node)** | 48k engine, resamplers, decimators, non-defeatable limiter, jitter buffer, cue tones, all codecs + priority | Filter/limiter tests pass; negotiate each codec on a test node |
 | **3 Navigation (done)** | Quick Connect, favorites (on-device + config.json), node DB + search, recents, step speed-dials, text entry, account entry | Connect to any node without a computer |
 | **4 Views (done)** | Connected Nodes (`L`), Stats, talker display, DTMF page, Undo/Mute/Sample | — |
-| **5 Processing** | Gain/EQ/comp on both paths, RNNoise both, AGC incoming, sidetone + gating, duck-on-speaker | CPU within budget |
+| **5 Processing (done)** | Gain/EQ/comp on both paths, RNNoise both, AGC incoming, sidetone + gating, duck-on-speaker | CPU within budget |
 | **6 Recording** | 3 modes, sources, Capture buffer, Loop replay | Files import into a Move set |
 | **7 Background & polish** | Background duck, auto-reconnect, TX timeout, announcements, help.json | Screen-reader walkthrough clean |
 | **8 Web** | settings-schema complete; web_ui.html Tool tab (favorites editor + live dashboard) | — |

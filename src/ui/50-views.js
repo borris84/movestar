@@ -494,19 +494,10 @@ const HOME_ITEMS = [
             saveSettings();
         }
     },
+    submenu('Audio', AUDIO_VIEW),
     submenu('Codecs', CODEC_VIEW),
     submenu('Sounds', SOUND_VIEW),
     submenu('Account', ACCOUNT_VIEW),
-    {
-        label: () => 'Bkgd duck',
-        spokenLabel: 'Background duck',
-        value: () => settings.duck ? '-12 dB' : '0 dB',
-        spoken: () => settings.duck ? 'minus 12 decibels' : '0 decibels',
-        click: () => {
-            settings.duck = settings.duck ? 0 : 1;
-            reconfigure();
-        }
-    },
     {
         label: () => 'Background',
         spokenLabel: 'Run in background',

@@ -16,7 +16,8 @@ static uint8_t mailbox[4096];
 static plugin_api_v2_t *api;
 static void *inst;
 static unsigned key_id, parked;
-static double mic_hz, mic_amp, mic_phase;
+static double mic_hz, mic_amp, mic_phase, mic_noise;
+static unsigned noise_seed = 1, speaker = 1;
 static FILE *rec;
 static int stalled;
 
@@ -36,12 +37,14 @@ static void run(int ms) {
     char state[32];
     while (next < until) {
         if (!stalled && next >= report) { /* what ui.js does */
-            snprintf(state, sizeof(state), "%u,%u", parked, key_id);
+            snprintf(state, sizeof(state), "%u,%u,%u", parked, key_id, speaker);
             api->set_param(inst, "host_state", state);
             report = next + 200000000ull;
         }
         for (int i = 0; i < 128; i++) {
-            int16_t v = (int16_t)(mic_amp * sin(mic_phase));
+            noise_seed = noise_seed * 1103515245u + 12345u;
+            double hiss = mic_noise * ((int)(noise_seed >> 16) - 32768) / 32768.0;
+            int16_t v = (int16_t)(mic_amp * sin(mic_phase) + hiss);
             mic_phase += 2 * M_PI * mic_hz / 44100.0;
             in[2 * i] = v;
             in[2 * i + 1] = 0; /* only the left channel may be used */
@@ -66,10 +69,10 @@ int main(void) {
     inst = api->create_instance("/tmp", NULL);
     if (!inst) return 1;
 
-    char line[256];
+    char line[1024];
     while (fgets(line, sizeof(line), stdin)) {
-        char cmd[32] = "", arg[200] = "";
-        sscanf(line, "%31s %199[^\n]", cmd, arg);
+        char cmd[32] = "", arg[900] = "";
+        sscanf(line, "%31s %899[^\n]", cmd, arg);
         if (strcmp(cmd, "connect") == 0) api->set_param(inst, "connect", arg);
         else if (strcmp(cmd, "disconnect") == 0) api->set_param(inst, "disconnect", "1");
         else if (strcmp(cmd, "config") == 0) api->set_param(inst, "config", arg);
@@ -77,6 +80,9 @@ int main(void) {
         else if (strcmp(cmd, "parked") == 0) parked = (unsigned)atoi(arg);
         else if (strcmp(cmd, "stall") == 0) stalled = atoi(arg);
         else if (strcmp(cmd, "mic") == 0) sscanf(arg, "%lf %lf", &mic_hz, &mic_amp);
+        else if (strcmp(cmd, "noise") == 0) mic_noise = atof(arg);
+        else if (strcmp(cmd, "speaker") == 0) speaker = (unsigned)atoi(arg);
+        else if (strcmp(cmd, "proc") == 0) api->set_param(inst, "proc", arg);
         else if (strcmp(cmd, "run") == 0) run(atoi(arg));
         else if (strcmp(cmd, "dtmf") == 0 || strcmp(cmd, "who") == 0 || strcmp(cmd, "mute") == 0)
             api->set_param(inst, cmd, arg);

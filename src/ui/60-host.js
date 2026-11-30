@@ -42,6 +42,8 @@ function updateLeds(force) {
     setButtonLED(MoveMute, entry ? WhiteLedOff : muted ? WhiteLedBright : WhiteLedDim, force);
     setButtonLED(MoveUndo, !entry && !busy && recents.length ? WhiteLedDim : WhiteLedOff,
         force);
+    setButtonLED(MoveUp, entry ? WhiteLedOff : WhiteLedDim, force);
+    setButtonLED(MoveDown, entry ? WhiteLedOff : WhiteLedDim, force);
     setButtonLED(MoveCopy, entry ? WhiteLedOff : WhiteLedDim, force);
     setButtonLED(MoveLeft, entry ? WhiteLedDim : WhiteLedOff, force);
     setButtonLED(MoveRight, entry ? WhiteLedDim : WhiteLedOff, force);
@@ -61,7 +63,8 @@ function draw() {
         items: items(),
         selectedIndex: frame().selected,
         getLabel: (item) => item.label(),
-        getValue: (item) => item.value(),
+        getValue: (item) => frame().editing && item === selectedItem()
+            ? '[' + item.value() + ']' : item.value(),
         valueAlignRight: true,
         prioritizeSelectedValue: true,
         announce: false
@@ -69,6 +72,17 @@ function draw() {
     drawMenuFooter(view.footer || ['Click: select', 'Back: back']);
     host_flush_display();
     needsRedraw = false;
+}
+
+let speakerWas = true;
+
+/* The DSP mutes the sidetone by itself; the user is told. */
+function watchHeadphones() {
+    const speaker = speakerInUse();
+    if (speaker && !speakerWas && settings.audio.side) {
+        say('Sidetone muted: headphones disconnected');
+    }
+    speakerWas = speaker;
 }
 
 /* ---- host callbacks ------------------------------------------------------- */
@@ -91,6 +105,9 @@ globalThis.init = function () {
     later = null;
     speechUntil = 0;
     resetLinkState();
+    saveDueAt = 0;
+    lastProcAt = 0;
+    speakerWas = true;
     requestId = Date.now() % 1000000000; /* never what a new DSP reports */
     configText = '';
     useConfig({});
@@ -98,6 +115,7 @@ globalThis.init = function () {
     loadSettings();
     loadRecents();
     loadDirectory();
+    procRevision = (Date.now() % 1000000000) + 1;
     configRevision = (Date.now() % 1000000000) + 1;
     needsRedraw = true;
     refreshHostState();
@@ -141,6 +159,8 @@ globalThis.tick = function () {
     }
     if (waiting.length && !onAir()) speakNow(waiting.splice(0).join('. '));
     sayLater();
+    saveIfDue();
+    watchHeadphones();
     if (!globalThis.overtakeParked) {
         updateLeds(false);
         if (needsRedraw) draw();
@@ -155,7 +175,10 @@ function fromHome(open) {
 
 function turnWheel(step) {
     const item = selectedItem();
-    if (shiftHeld && item.move) {
+    if (frame().editing && item.param) {
+        stepParam(item.param, step);
+        sayNav(paramText(item.param, true));
+    } else if (shiftHeld && item.move) {
         item.move(step);
     } else {
         const f = frame();
@@ -179,7 +202,9 @@ globalThis.onMidiMessageInternal = function (data) {
     if (type === 0x90 || type === 0x80) {
         const note = data[1];
         const down = type === 0x90 && data[2] > 0;
-        if (note >= MoveStep1 && note < MoveStep1 + STEP_COUNT) {
+        if (note < 8) { /* a finger resting on a knob */
+            if (type === 0x90 && data[2] >= 64) knobTouched(note);
+        } else if (note >= MoveStep1 && note < MoveStep1 + STEP_COUNT) {
             if (down) stepPress(note - MoveStep1 + 1, shiftHeld);
         } else if (frame().view.keypad) {
             if (down && DTMF_PADS[note]) sendDigit(DTMF_PADS[note]);
@@ -193,7 +218,10 @@ globalThis.onMidiMessageInternal = function (data) {
     const cc = data[1];
     const value = data[2];
 
-    if (cc === MovePlay) {
+    if (cc >= MoveKnob1 && cc < MoveKnob1 + 8) {
+        const delta = decodeDelta(value);
+        if (delta) knobTurned(cc - MoveKnob1, delta);
+    } else if (cc === MovePlay) {
         if (value > 0) pttPress('play');
         else pttRelease('play');
     } else if (cc === MoveMainKnob) {
@@ -213,6 +241,10 @@ globalThis.onMidiMessageInternal = function (data) {
         fromHome(openDtmf);
     } else if (cc === MoveSample) {
         fromHome(openWhere);
+    } else if (cc === MoveUp) {
+        nudgeVolume(1);
+    } else if (cc === MoveDown) {
+        nudgeVolume(-1);
     } else if (cc === MoveUndo) {
         reconnect();
     } else if (cc === MoveMute) {
@@ -221,6 +253,10 @@ globalThis.onMidiMessageInternal = function (data) {
         const node = contextNode();
         if (node) addFavorite(node);
         else sayNav('No node to add');
+    } else if (cc === MoveMainButton && frame().editing) {
+        frame().editing = false;
+        sayNav(describe(selectedItem()));
+        needsRedraw = true;
     } else if (cc === MoveMainButton) {
         const item = selectedItem();
         item.click();
@@ -228,7 +264,11 @@ globalThis.onMidiMessageInternal = function (data) {
         needsRedraw = true;
     } else if (cc === MoveBack) {
         /* Shift+Back is taken by the host: full exit. */
-        if (stack.length > 1) goBack();
+        if (frame().editing) {
+            frame().editing = false;
+            sayNav(describe(selectedItem()));
+            needsRedraw = true;
+        } else if (stack.length > 1) goBack();
         else park();
     }
 };
