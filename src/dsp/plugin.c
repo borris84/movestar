@@ -26,6 +26,8 @@
 #define TX_LIMIT_SECONDS ((int)(MV_PTT_TIMEOUT_FRAMES / MV_PTT_RATE))
 
 #define SESSION_LEN 32 /* hex digits */
+/* The key numbers a replay on the air uses. The UI's stay below this bit. */
+#define AIR_KEY 0x80000000u
 
 /* End-of-over sound styles, in the order the UI offers them. */
 enum { END_BEEP = 0, END_CHIRP, END_OFF, END_STYLES };
@@ -47,6 +49,7 @@ typedef struct {
     atomic_uint key_id, host_state_age;
     atomic_int key_style, key_db, end_style, end_db;
     atomic_uint config_rev;
+    atomic_int air_wanted; /* the replay playing is to be transmitted */
     atomic_int muted;
     atomic_int speaker; /* the built-in speaker is in use */
     atomic_int volume_db, duck_db;
@@ -61,6 +64,9 @@ typedef struct {
     atomic_uint tx_frames, release_seq, release_why;
 
     /* render_block private */
+    int air_on;          /* a replay on the air has been taken up */
+    uint32_t air_id;     /* its key number */
+    uint32_t air_lead;   /* frames of its leading silence still to pass */
     mv_ptt_t ptt;
     mv_cue_t end_cue;
     int rx_was_active;
@@ -242,7 +248,7 @@ static void set_param(void *instance, const char *key, const char *val) {
             char *end;
             unsigned long id = strtoul(val + 2, &end, 10);
             atomic_store(&m->parked, val[0] == '1');
-            atomic_store(&m->key_id, (unsigned)id);
+            atomic_store(&m->key_id, (unsigned)id & ~AIR_KEY);
             /* anything but a clear "no" counts as the speaker */
             atomic_store(&m->speaker, !(end[0] == ',' && end[1] == '0'));
             atomic_store(&m->host_state_age, 0);
@@ -268,9 +274,14 @@ static void set_param(void *instance, const char *key, const char *val) {
         mv_recorder_record(m->recorder, val[0] == '1');
     } else if (strcmp(key, "capture") == 0) {
         mv_recorder_capture(m->recorder);
-    } else if (strcmp(key, "replay") == 0) { /* "1" start, "0" stop */
-        if (val[0] != '1') mv_recorder_replay_stop(m->recorder);
-        else if (!mv_recorder_replaying(m->recorder)) mv_recorder_replay(m->recorder);
+    } else if (strcmp(key, "replay") == 0) { /* "1" local, "2" on the air, "0" stop */
+        if (val[0] != '1' && val[0] != '2') {
+            atomic_store(&m->air_wanted, 0);
+            mv_recorder_replay_stop(m->recorder);
+        } else if (!mv_recorder_replaying(m->recorder)) {
+            atomic_store(&m->air_wanted, val[0] == '2');
+            mv_recorder_replay(m->recorder);
+        }
     } else if (strcmp(key, "dir_update") == 0) {
         store_request(m, MV_STORE_DIRECTORY, val);
     } else if (strcmp(key, "dir_stats") == 0) {
@@ -443,6 +454,43 @@ static int16_t clip16(float v) {
     return (int16_t)lrintf(v);
 }
 
+static void air_stop(movestar_t *m) {
+    atomic_store(&m->air_wanted, 0);
+    m->air_on = 0;
+    mv_recorder_replay_stop(m->recorder);
+}
+
+/* A replay on the air presses the key itself, once the silence that leaves room
+ * for the announcement has passed, and lets go when the audio runs out. So it
+ * gets the same tones, limit and releases as talking. Returns the key to use.
+ * Pressing the key, or anything that would end a transmission, ends it. */
+static uint32_t air_key(movestar_t *m, uint32_t key, mv_release_t hold, int frames) {
+    if (!atomic_load(&m->air_wanted)) {
+        m->air_on = 0;
+        return key;
+    }
+    if (key || hold != MV_RELEASE_NONE) {
+        air_stop(m);
+        return key;
+    }
+    if (!mv_recorder_replaying(m->recorder)) { /* it has all been sent */
+        atomic_store(&m->air_wanted, 0);
+        m->air_on = 0;
+        return 0;
+    }
+    if (!m->air_on) {
+        m->air_on = 1;
+        m->air_id = AIR_KEY | (m->air_id + 1);
+        m->air_lead = MV_REC_REPLAY_LEAD;
+    }
+    if (!m->air_lead) return m->air_id;
+    int16_t silence[MV_BLOCK_MAX];
+    int n = mv_recorder_replay_read(m->recorder, silence,
+                                    m->air_lead < (uint32_t)frames ? (int)m->air_lead : frames);
+    m->air_lead -= (uint32_t)n;
+    return 0;
+}
+
 static void render_block(void *instance, int16_t *out, int frames) {
     movestar_t *m = instance;
     memset(out, 0, (size_t)frames * 2 * sizeof(int16_t));
@@ -461,24 +509,37 @@ static void render_block(void *instance, int16_t *out, int frames) {
     m->ptt.level_db = atomic_load(&m->key_db);
     m->ptt.timeout_frames = (uint32_t)atomic_load(&m->tx_limit) * MV_PTT_RATE;
     float tone[MV_BLOCK_MAX];
-    mv_ptt_out_t p = mv_ptt_block(&m->ptt, atomic_load(&m->key_id), hold, frames, tone);
+    uint32_t key = air_key(m, atomic_load(&m->key_id), hold, frames);
+    mv_ptt_out_t p = mv_ptt_block(&m->ptt, key, hold, frames, tone);
 
-    /* The mic leaves this function only while transmitting. */
-    if (p.capture && g_host && g_host->mapped_memory) {
+    /* The mic leaves this function only while transmitting, and never while the
+     * key is a replay's. */
+    int16_t air[MV_BLOCK_MAX];
+    int air_frames = 0;
+    if (p.capture && (m->ptt.active_id & AIR_KEY)) {
+        air_frames = mv_recorder_replay_read(m->recorder, air, frames);
+        /* should the recorder ever lag, silence keeps the transmission whole */
+        if (air_frames || mv_recorder_replaying(m->recorder)) {
+            memset(air + air_frames, 0, (size_t)(frames - air_frames) * sizeof(int16_t));
+            mv_engine_mic(m->engine, air, frames, 1);
+        }
+    } else if (p.capture && g_host && g_host->mapped_memory) {
         const int16_t *in = (const int16_t *)(g_host->mapped_memory + g_host->audio_in_offset);
         int16_t mono[MV_BLOCK_MAX];
         for (int i = 0; i < frames; i++) mono[i] = in[2 * i]; /* left channel */
-        mv_engine_mic(m->engine, mono, frames);
+        mv_engine_mic(m->engine, mono, frames, 0);
     }
     if (p.end) {
         int forced = m->ptt.release_seq != m->releases_seen;
         mv_engine_mic_end(m->engine, forced ? (int)m->ptt.release_reason : MV_RELEASE_NONE);
     }
+    /* a replay that was cut off by the DSP does not carry on locally */
+    if (m->ptt.release_seq != m->releases_seen && m->air_on) air_stop(m);
     m->releases_seen = m->ptt.release_seq;
 
-    /* A replay never plays while keyed (the speaker feeds the mic) or in the
+    /* A replay never plays while talking (the speaker feeds the mic) or in the
      * background, where it could not be stopped. */
-    if (m->ptt.state != MV_PTT_IDLE || parked) mv_recorder_replay_stop(m->recorder);
+    if ((m->ptt.state != MV_PTT_IDLE && !m->air_on) || parked) air_stop(m);
     int replaying = mv_recorder_replaying(m->recorder);
 
     /* A sound when the far end's over has finished playing. Never while keyed:
@@ -509,7 +570,8 @@ static void render_block(void *instance, int16_t *out, int frames) {
     int open = mv_monitor_gate_open(atomic_load(&m->sidetone_on), m->headphones_run);
     atomic_store(&m->side_open, open);
     int16_t side[MV_BLOCK_MAX];
-    int got = mv_engine_sidetone(m->engine, side, frames, open && m->ptt.state == MV_PTT_TX);
+    int got = mv_engine_sidetone(m->engine, side, frames,
+                                 open && m->ptt.state == MV_PTT_TX && !m->air_on);
     float side_gain = atomic_load(&m->sidetone_gain);
     for (int i = 0; i < got; i++) tone[i] += (float)side[i] * side_gain;
 
@@ -524,15 +586,19 @@ static void render_block(void *instance, int16_t *out, int frames) {
                             (m->ptt.state == MV_PTT_TX || sent ? MV_REC_TX : 0));
     mv_recorder_block(m->recorder, &block);
 
-    /* A replay is heard at the listening volume, in place of the live audio. */
-    if (replaying) {
-        int16_t again[MV_BLOCK_MAX];
-        int n = mv_recorder_replay_read(m->recorder, again, frames);
-        float level = powf(10.0f, (float)atomic_load(&m->volume_db) / 20.0f);
-        for (int i = 0; i < n; i++) tone[i] += (float)again[i] * level;
-    } else {
+    /* A replay is heard at the listening volume, in place of the live audio. One
+     * on the air is heard as it is sent; air_key and the capture above read it. */
+    int16_t again[MV_BLOCK_MAX];
+    const int16_t *heard = air;
+    int heard_frames = air_frames;
+    if (replaying && !m->air_on) {
+        heard = again;
+        heard_frames = mv_recorder_replay_read(m->recorder, again, frames);
+    } else if (!replaying) {
         mv_recorder_replay_read(m->recorder, NULL, 0); /* discard leftovers */
     }
+    float level = powf(10.0f, (float)atomic_load(&m->volume_db) / 20.0f);
+    for (int i = 0; i < heard_frames; i++) tone[i] += (float)heard[i] * level;
 
     /* volume, mute and ducking apply to received audio, not to local sounds */
     float target = powf(10.0f, (float)atomic_load(&m->volume_db) / 20.0f);

@@ -63,8 +63,7 @@ mv_codec_list_t mv_codec_list_parse(const char *text) {
 }
 
 mv_codec_list_t mv_codec_list_default(void) {
-    mv_codec_list_t l = {MV_CODEC_COUNT, {0}};
-    for (int i = 0; i < MV_CODEC_COUNT; i++) l.id[i] = (uint8_t)i;
+    mv_codec_list_t l = {3, {MV_CODEC_ULAW, MV_CODEC_ADPCM, MV_CODEC_GSM}};
     return l;
 }
 

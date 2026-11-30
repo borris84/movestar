@@ -225,7 +225,7 @@ globalThis.onMidiMessageInternal = function (data) {
         return;
     }
     if (type === 0xB0 && data[1] === MoveLoop) {
-        if (data[2] > 0) replayLast();
+        if (data[2] > 0) replayLast(shiftHeld);
         return;
     }
     if (entry) {

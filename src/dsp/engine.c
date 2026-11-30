@@ -68,7 +68,7 @@
 
 typedef struct {
     int16_t s[MV_BLOCK_MAX];
-    uint16_t n, end, why;
+    uint16_t n, end, why, replay;
 } mic_block_t;
 
 typedef struct {
@@ -165,6 +165,7 @@ struct mv_engine {
     float ceiling;
     int16_t tx_pending[MV_CODEC_MAX_FRAME];
     int tx_fill, in_over;
+    int over_replay; /* the transmission under way is a replay */
     uint32_t over_frames;
     uint64_t last_voice_ms;
     int playing;
@@ -723,7 +724,7 @@ static void push_work(mv_engine_t *e, float *x, size_t n, uint64_t now) {
 static void push_mic(mv_engine_t *e, const float *x, size_t n, uint64_t now) {
     float work[MV_BLOCK_MAX * 2];
     size_t got = mv_resampler_process(e->tx_in, x, n, work);
-    mv_chain_process(e->tx_chain, work, got);
+    if (!e->over_replay) mv_chain_process(e->tx_chain, work, got);
     push_work(e, work, got, now);
 }
 
@@ -735,7 +736,7 @@ static void finish_over(mv_engine_t *e, uint64_t now, int why) {
         push_mic(e, zero, c, now);
         tail -= c;
     }
-    for (size_t lag = mv_chain_latency(e->tx_chain); lag;) {
+    for (size_t lag = e->over_replay ? 0 : mv_chain_latency(e->tx_chain); lag;) {
         float z[MV_BLOCK_MAX] = {0};
         size_t c = lag < MV_BLOCK_MAX ? lag : MV_BLOCK_MAX;
         mv_chain_process(e->tx_chain, z, c);
@@ -776,6 +777,7 @@ static void transmit(mv_engine_t *e, uint64_t now) {
         }
         if (!e->in_over) {
             e->in_over = 1;
+            e->over_replay = b.replay;
             e->tx_fill = 0;
             e->over_frames = 0;
             mv_resampler_reset(e->tx_in);
@@ -786,7 +788,7 @@ static void transmit(mv_engine_t *e, uint64_t now) {
             mv_resampler_reset(e->side_out);
             mv_chain_restart(e->tx_chain);
             mv_limiter_reset(&e->limiter);
-            elog(e, "transmit started");
+            elog(e, b.replay ? "transmit started, replay" : "transmit started");
             mv_iax_key(&e->iax, now);
         }
         float in[MV_BLOCK_MAX];
@@ -1122,19 +1124,20 @@ void mv_engine_set_codecs(mv_engine_t *e, uint32_t packed) {
     if (mv_codec_list_unpack(packed).count) atomic_store(&e->codecs, packed);
 }
 
-void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames) {
+void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames, int replay) {
     mic_block_t b;
     if (frames > MV_BLOCK_MAX) frames = MV_BLOCK_MAX;
     memcpy(b.s, mono, (size_t)frames * sizeof(int16_t));
     b.n = (uint16_t)frames;
     b.end = 0;
     b.why = 0;
+    b.replay = replay != 0;
     /* keep one slot free so the end mark can always be queued */
     if (mv_ring_count(&e->mic) < MIC_BLOCKS - 1) mv_ring_write(&e->mic, &b, 1);
 }
 
 void mv_engine_mic_end(mv_engine_t *e, int why) {
-    mic_block_t b = {{0}, 0, 1, (uint16_t)why};
+    mic_block_t b = {{0}, 0, 1, (uint16_t)why, 0};
     mv_ring_write(&e->mic, &b, 1);
 }
 

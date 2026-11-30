@@ -62,6 +62,8 @@ const CODECS = {
     gsm: { label: 'GSM', spoken: 'G S M' }
 };
 const DEFAULT_ORDER = Object.keys(CODECS);
+/* Few nodes take these, so they start off and mu-law is asked for first. */
+const DEFAULT_OFF = ['slin16', 'g722', 'opus'];
 
 let shiftHeld = false;
 let status = {};
@@ -316,9 +318,9 @@ function loadSettings() {
     const order = (Array.isArray(stored.codecs) ? stored.codecs : [])
         .filter((c, i, all) => DEFAULT_ORDER.indexOf(c) >= 0 && all.indexOf(c) === i);
     DEFAULT_ORDER.forEach((c) => { if (order.indexOf(c) < 0) order.push(c); });
-    let off = (Array.isArray(stored.off) ? stored.off : [])
+    let off = (Array.isArray(stored.off) ? stored.off : DEFAULT_OFF)
         .filter((c) => DEFAULT_ORDER.indexOf(c) >= 0);
-    if (order.every((c) => off.indexOf(c) >= 0)) off = [];
+    if (order.every((c) => off.indexOf(c) >= 0)) off = DEFAULT_OFF.slice();
     settings = {
         node: /^[1-9]\d{3,6}$/.test(stored.node) ? stored.node : '',
         play: whole(stored.play, 2, 0),

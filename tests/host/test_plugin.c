@@ -88,6 +88,14 @@ static void recording(void) {
         api->render_block(inst, out, 128);
     }
     CHECK(strcmp(field("lp"), "0") == 0);
+    /* on the air with no connection: nothing keys, nothing is left playing */
+    set("replay", "2");
+    for (int i = 0; i < 100; i++) {
+        usleep(1000);
+        api->render_block(inst, out, 128);
+        CHECK(strcmp(field("tx"), "0") == 0);
+    }
+    CHECK(strcmp(field("lp"), "0") == 0);
 
     /* Record without a connection: it is on, and nothing is written */
     set("record", "1");

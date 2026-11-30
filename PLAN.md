@@ -349,6 +349,7 @@ Sample, ◀ ▶, + −, 4 track buttons, master volume.
 | **Record** | Start/stop recording (settings in §6) |
 | **Capture** | **Retroactive save:** writes the last N minutes (rolling buffer, default 5) to a file. For "I wish I'd been recording that." |
 | **Loop** | **Replay the last incoming transmission** locally (missed what they said). |
+| **Shift+Loop** | The same replay **on the air**, as a transmission of ours, heard locally as it goes. The DSP presses and releases the key itself after the announcement, so tones, time limit and releases are those of talking. The mic is never sent during it; mic processing is skipped, the transmit limiter is not. Talking, Loop again, Delete, the background or a lost link end it. |
 | **Undo** | **Reconnect** to the last node (also handy after a dropped connection). |
 | **Copy** | Add current node to favorites |
 | **Mute** | Mute incoming audio locally (connection stays up) |
@@ -600,6 +601,9 @@ Decided (2026-11-29):
 Decided (2026-11-30):
 - Movestar is published to the user's own GitHub repository only. It is not
   submitted to the Schwung catalog: it is too niche.
+
+- SLIN16, G.722 and Opus start off; the priority order is unchanged, so mu-law
+  is asked for first. Saved codec choices are left alone.
 
 No open questions remain for Phase 1.
 

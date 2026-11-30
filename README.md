@@ -29,7 +29,9 @@ Open Movestar from Move's tools, then set your call sign and password under
 - Talk with Play or the bottom pads, each latching, momentary or off. A time
   limit, and tones that are never transmitted.
 - Codecs: SLIN16, G.722, Opus, mu-law, ADPCM and GSM, with your own order of
-  preference. The node decides which it accepts; many accept only mu-law.
+  preference. SLIN16, G.722 and Opus start off, so mu-law is asked for first;
+  turn them on under **Codecs** for nodes that accept them. Many accept only
+  mu-law.
 - Audio processing both ways: noise removal, gain, three-band EQ, compressor,
   automatic gain for incoming audio, and a limiter on the microphone that cannot
   be switched off. Sidetone through headphones.
@@ -52,6 +54,7 @@ Open Movestar from Move's tools, then set your call sign and password under
 | Sample | Where am I |
 | Mute | Silence the node |
 | Record, Capture, Loop | Record; save what you just heard; replay the last transmission |
+| Shift+Loop | Replay the last transmission on the air, as one of yours |
 | Undo | Reconnect |
 | Copy | Add a favorite |
 | + and - | Volume |

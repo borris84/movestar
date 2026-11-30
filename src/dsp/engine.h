@@ -80,9 +80,11 @@ void mv_engine_set_codecs(mv_engine_t *e, uint32_t packed);
 /* audio. node is a number of 4 to 7 digits; anything else is ignored. */
 void mv_engine_connect(mv_engine_t *e, const char *node);
 void mv_engine_disconnect(mv_engine_t *e);
-/* audio. One block of mic samples to transmit, and the end of a transmission
- * (why: an mv_release_t, for the log). */
-void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames);
+/* audio. One block of samples to transmit, and the end of a transmission
+ * (why: an mv_release_t, for the log). replay: the block is received audio being
+ * sent again, not the mic, so the mic processing is left out. The transmit
+ * limiter applies to both. One transmission is all one or all the other. */
+void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames, int replay);
 void mv_engine_mic_end(mv_engine_t *e, int why);
 /* audio. The processing settings. Returns 0 if the engine has not yet taken the
  * previous ones; try again. */

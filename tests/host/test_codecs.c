@@ -227,7 +227,8 @@ int main(void) {
     CHECK(u.count == 3 && memcmp(u.id, l.id, 3) == 0);
     mv_codec_list_t d = mv_codec_list_default();
     u = mv_codec_list_unpack(mv_codec_list_pack(&d));
-    CHECK(u.count == MV_CODEC_COUNT && u.id[0] == MV_CODEC_SLIN16);
+    CHECK(u.count == 3 && u.id[0] == MV_CODEC_ULAW && u.id[1] == MV_CODEC_ADPCM &&
+          u.id[2] == MV_CODEC_GSM);
     CHECK(mv_codec_list_parse("").count == 0 && mv_codec_list_unpack(0xFFFFFFFF).count == 0);
     puts("ok");
     return 0;

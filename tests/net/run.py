@@ -823,6 +823,86 @@ def recording_tests(ip):
     check("keying stops a replay", s.get("lp") == "0", s.get("lp"))
     c.cmd("key 0")
     c.cmd("run 600")
+
+    print("replay on the air")
+    c.proc(tx=dict(gain=-30))  # microphone processing must leave the replay alone
+    c.cmd("mic 700 32000")  # and the mic must not get out with it
+
+    def on_air(tag, during):
+        """What the node receives while `during` runs."""
+        path = os.path.join(OUT, f"{tag}.sln")
+        if os.path.exists(path):
+            os.remove(path)
+        chan = link_channel()
+        ast(f"mixmonitor start {chan} /out/{tag}.mix.wav,r(/out/{tag}.sln)")
+        during()
+        c.cmd("run 900")
+        ast(f"mixmonitor stop {chan}")
+        c.cmd("run 300")
+        return samples(path) if os.path.exists(path) else array.array("h")
+
+    def sending():
+        s = c.cmd("replay 2")
+        return c.until(lambda s: s.get("tx") == "3", 4)
+
+    def whole():
+        c.cmd("rec /out/speaker.raw")
+        s = c.cmd("replay 2")
+        s = c.cmd("run 500")
+        check("on the air, waits for the announcement before keying",
+              s.get("tx") == "0" and s.get("lp") == "1", f"tx {s.get('tx')} lp {s.get('lp')}")
+        s = c.until(lambda s: s.get("tx") == "3", 4)
+        check("then transmits", s.get("tx") == "3", s.get("tx"))
+        s = c.until(lambda s: s.get("lp") == "0" and s.get("tx") == "0", 20)
+        check("and stops by itself", s.get("lp") == "0" and s.get("tx") == "0",
+              f"tx {s.get('tx')} lp {s.get('lp')}")
+        c.cmd("rec off")
+
+    x = on_air("air", whole)
+    sent, _ = strongest(x, 440)
+    mic, _ = strongest(x, 700)
+    here, _ = strongest(samples(os.path.join(OUT, "speaker.raw")), 440, 44100)
+    check("the node hears the replay, without the mic's gain",
+          sent > 2000 and abs(20 * math.log10(sent / max(here, 1))) < 6,
+          f"node {sent:.0f}, speaker {here:.0f}")
+    check("and nothing of the mic", mic < sent / 50, f"{mic:.0f}")
+    peak = max((abs(v) for v in x), default=0)
+    check("limited like the mic", peak <= 32768 * 10 ** (-4.99 / 20), f"{peak}")
+    check("heard here as it is sent", here > 2000, f"{here:.0f}")
+
+    c.proc()
+
+    def cut_in():
+        sending()
+        c.cmd("run 700")
+        key[0] += 1
+        c.cmd(f"key {key[0]}")
+        s = c.cmd("run 1500")
+        check("talking cuts in on a replay", s.get("lp") == "0" and s.get("tx") == "3",
+              f"tx {s.get('tx')} lp {s.get('lp')}")
+        c.cmd("key 0")
+
+    x = on_air("cutin", cut_in)
+    check("and the mic is what goes out then", strongest(x, 700)[0] > 2000,
+          f"{strongest(x, 700)[0]:.0f}")
+    c.cmd("run 600")
+    sending()
+    c.cmd("run 500")
+    c.cmd("replay 0")
+    s = c.cmd("run 400")
+    check("stopping a replay unkeys", s.get("lp") == "0" and s.get("tx") == "0",
+          f"tx {s.get('tx')} lp {s.get('lp')}")
+    c.cmd("run 600")
+    sending()
+    c.cmd("parked 1")
+    s = c.cmd("run 400")
+    check("going to the background ends it, and it does not carry on",
+          s.get("tx") == "0" and s.get("lp") == "0" and s.get("why") == "2",
+          f"tx {s.get('tx')} lp {s.get('lp')} why {s.get('why')}")
+    c.cmd("parked 0")
+    c.cmd("mic 700 0")
+    c.cmd("run 600")
+
     c.cmd("replay 1")
     c.cmd("run 500")
     c.cmd("parked 1")

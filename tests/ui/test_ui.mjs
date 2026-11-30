@@ -397,13 +397,19 @@ const enabledList = () => configParts(lastWrite('config'))[3];
 fresh({ favorites: '506316' });
 goto(9);
 click();
-assert.match(last(), /^Codecs\..*S lin 16: On, priority 1 of 6/);
-click();
-assert.equal(last(), 'S lin 16 Off');
-assert.equal(enabledList(), 'g722,opus,ulaw,adpcm,gsm');
+/* to begin with the wideband codecs are off, so mu-law is asked for first */
+assert.equal(enabledList(), 'ulaw,adpcm,gsm');
+assert.match(last(), /^Codecs\..*S lin 16: Off, priority 1 of 6/);
 click();
 assert.equal(last(), 'S lin 16 On');
-turn(1); turn(1); turn(1); /* mu-law */
+assert.equal(enabledList(), 'slin16,ulaw,adpcm,gsm');
+click();
+assert.equal(last(), 'S lin 16 Off');
+click();
+turn(1); click(); /* G.722 on */
+turn(1); click(); /* Opus on */
+assert.equal(enabledList(), 'slin16,g722,opus,ulaw,adpcm,gsm');
+turn(1); /* mu-law */
 assert.equal(last(), 'mu law: On, priority 4 of 6');
 shift(true);
 turn(-1); turn(-1); turn(-1); turn(-1);
@@ -423,7 +429,9 @@ shift(true); turn(1); shift(false); /* not movable: just moves the cursor */
 assert.equal(last(), 'Done');
 turn(-1);
 click();
-assert.equal(enabledList(), 'slin16,g722,opus,ulaw,adpcm,gsm');
+assert.equal(last(), 'Default order. S lin 16, G 7 22 and Opus off');
+assert.equal(enabledList(), 'ulaw,adpcm,gsm');
+assert.deepEqual(stored().codecs, ['slin16', 'g722', 'opus', 'ulaw', 'adpcm', 'gsm']);
 /* PTT works here too; Back returns home rather than parking */
 connectDsp();
 pad(true); assert.ok(keyed() > 0); pad(false);
@@ -447,6 +455,11 @@ turn(1); turn(1); click(); /* Done */
 back();
 assert.equal(suspended, 1);
 
+/* a saved choice to have every codec on is kept */
+dsp.cfg = 0;
+fresh({ favorites: '506316' }, '{"off":[]}');
+assert.equal(configParts(lastWrite('config'))[3], 'slin16,g722,opus,ulaw,adpcm,gsm');
+
 /* unreadable or out-of-range settings fall back to the defaults */
 for (const bad of ['{', 'null', '{"node":"12","play":9,"pad":"1","duck":-1}',
     '{"codecs":"g722","off":["slin16","g722","opus","ulaw","adpcm","gsm"],"keyLevel":99}',
@@ -457,7 +470,7 @@ for (const bad of ['{', 'null', '{"node":"12","play":9,"pad":"1","duck":-1}',
     assert.equal(last(), 'Play PTT: Latching', bad);
     const parts = configParts(lastWrite('config'));
     assert.equal(parts[2], '0,-20,0,-20', bad);
-    assert.equal(parts[3].split(',').sort().join(), 'adpcm,g722,gsm,opus,slin16,ulaw', bad);
+    assert.equal(parts[3].split(',').sort().join(), 'adpcm,gsm,ulaw', bad);
 }
 
 /* every menu item can be read out */
@@ -1501,6 +1514,49 @@ cc(LOOP);
 assert.equal(sinceWrites(mark, 'replay').length, 0, 'never while transmitting');
 assert.equal(spoken.length, n);
 play(true); play(false); dsp.tx = 0; tick();
+
+/* Shift and Loop sends the replay to the node */
+const shiftLoop = () => { shift(true); cc(LOOP); cc(LOOP, 0); shift(false); };
+now += 60000;
+mark = writes.length;
+shiftLoop();
+assert.deepEqual(sinceWrites(mark, 'replay'), ['2']);
+assert.equal(last(), 'Replay on air');
+dsp.lp = 1; dsp.tx = 3; tick();
+assert.equal(headerState, 'TX', 'the screen shows we are transmitting');
+assert.equal(leds.cc58, 124);
+n = spoken.length;
+cc(LOOP); cc(LOOP, 0); /* plain Loop stops it too */
+assert.deepEqual(sinceWrites(mark, 'replay'), ['2', '0']);
+assert.equal(spoken.length, n, 'nothing is said over the transmission');
+dsp.lp = 0; dsp.tx = 0; now += 60000; tick(); tick();
+assert.ok(spokenSince(n).includes('Replay stopped'));
+shiftLoop();
+dsp.lp = 1; dsp.tx = 3; tick();
+shiftLoop(); /* and so does Shift and Loop again */
+assert.deepEqual(sinceWrites(mark, 'replay'), ['2', '0', '2', '0']);
+dsp.lp = 0; dsp.tx = 0; now += 60000; tick(); tick();
+/* talking cuts in: the key is reported as usual, and the DSP drops the replay */
+shiftLoop();
+dsp.lp = 1; dsp.tx = 3; tick();
+play(true); play(false);
+assert.ok(keyed() > 0);
+play(true); play(false); dsp.lp = 0; dsp.tx = 0; tick();
+/* not while transmitting, with nothing to send, or without a connection */
+mark = writes.length;
+play(true); play(false); dsp.tx = 3; tick();
+shiftLoop();
+play(true); play(false); dsp.tx = 0; tick();
+dsp.lo = 0; tick();
+shiftLoop();
+assert.equal(last(), 'Nothing to replay yet');
+Object.assign(dsp, { lo: 12, ready: 0, link: 0 }); now += 60000; tick();
+shiftLoop();
+assert.equal(last(), 'Not connected');
+assert.equal(sinceWrites(mark, 'replay').length, 0);
+cc(LOOP); cc(LOOP, 0); /* listening needs no connection */
+assert.deepEqual(sinceWrites(mark, 'replay'), ['1']);
+dsp.lp = 0; tick();
 
 /* the screen: settings, knobs, and the same actions */
 startRecording();

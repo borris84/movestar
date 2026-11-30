@@ -103,20 +103,24 @@ function saveRecent() {
     else send('capture', 1);
 }
 
-/* Loop button: the last transmission again. */
-function replayLast() {
+/* Loop button: the last transmission again. With Shift it is also sent to the
+ * node, as a transmission of ours. */
+function replayLast(onTheAir) {
     if (num('lp')) {
         send('replay', 0);
         status.lp = '0';
-        sayNav('Replay stopped');
+        say('Replay stopped'); /* waits out the transmission, if it was on the air */
     } else if (onAir()) {
         return;
     } else if (!num('lo')) {
         sayNav('Nothing to replay yet');
+    } else if (onTheAir && !num('ready')) {
+        sayNav(num('link') === LINK_IDLE ? 'Not connected' : 'Not connected yet');
     } else {
-        send('replay', 1);
+        send('replay', onTheAir ? 2 : 1);
         status.lp = '1';
-        speakNow('Replay'); /* the DSP waits a second before playing */
+        /* the DSP waits a second before playing or keying */
+        speakNow(onTheAir ? 'Replay on air' : 'Replay');
     }
     needsRedraw = true;
 }

@@ -46,6 +46,8 @@ typedef struct {
 
 /* Parse "g722,ulaw"; unknown names and repeats are ignored. */
 mv_codec_list_t mv_codec_list_parse(const char *text);
+/* The codecs on to begin with, in priority order. SLIN16, G.722 and Opus start
+ * off: few nodes take them. */
 mv_codec_list_t mv_codec_list_default(void);
 /* Pack into one word, for handing between threads, and back. */
 uint32_t mv_codec_list_pack(const mv_codec_list_t *l);

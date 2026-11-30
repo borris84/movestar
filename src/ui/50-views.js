@@ -422,9 +422,9 @@ function moveCodec(index, step) {
 const CODEC_ITEMS = DEFAULT_ORDER.map((c, i) => codecItem(i)).concat([
     action('Default order', () => {
         settings.codecs = DEFAULT_ORDER.slice();
-        settings.off = [];
+        settings.off = DEFAULT_OFF.slice();
         reconfigure();
-        sayNav('Default order, all codecs on');
+        sayNav('Default order. S lin 16, G 7 22 and Opus off');
     }),
     done()
 ]);
