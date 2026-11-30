@@ -131,6 +131,10 @@ const STATS_VIEW = {
 function summary() {
     if (num('link') === LINK_IDLE) {
         const node = recents.length ? recents[0].node : settings.node;
+        if (retryPending()) {
+            return 'Connection lost. Waiting to reconnect to ' + speakNode(retry.node) +
+                (num('rec') ? '. Recording' : '');
+        }
         return 'Not connected' + (node ? '. Undo reconnects to ' + speakNode(node) : '') +
             (num('rec') ? '. Recording' : '');
     }
@@ -177,9 +181,16 @@ const WHERE_ITEMS = [
         click: () => {}
     }
 ];
+const MESSAGE_ITEM = {
+    label: () => 'Message',
+    value: () => message ? message.text : '',
+    spoken: () => '',
+    name: () => message ? messageSpoken() : 'No message',
+    click: () => {}
+};
 const WHERE_VIEW = {
     title: () => 'Where am I',
-    items: () => WHERE_ITEMS.concat([done()])
+    items: () => WHERE_ITEMS.concat(message ? [MESSAGE_ITEM, done()] : [done()])
 };
 
 /* Speaks the summary at once, and who is talking when the answers are in. */

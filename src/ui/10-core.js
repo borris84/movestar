@@ -50,6 +50,7 @@ const PAD_MODES = ['Momentary', 'Latching', 'Off'];
 const KEY_SOUNDS = ['Blip', 'Click', 'Off'];
 const END_SOUNDS = ['Beep', 'Chirp', 'Off'];
 const LEVELS = [-30, -25, -20, -15, -10]; /* dB */
+const TIME_LIMITS = [30, 60, 90, 120, 180]; /* longest transmission, seconds */
 
 /* In default priority order. "spoken" avoids the speech engine mangling names. */
 const CODECS = {
@@ -260,6 +261,7 @@ function connect() {
         return;
     }
     releaseAll();
+    cancelRetry();
     send('connect', settings.node);
 }
 
@@ -272,8 +274,11 @@ function connectTo(node) {
 
 function disconnect() {
     releaseAll();
+    const waiting = retryPending();
+    cancelRetry();
     if (num('link') === LINK_IDLE) {
-        sayNav('Not connected');
+        sayNav(waiting ? 'Reconnect cancelled' : 'Not connected');
+        needsRedraw = true;
         return;
     }
     send('disconnect', 1);
@@ -314,6 +319,10 @@ function loadSettings() {
         keyLevel: whole(stored.keyLevel, LEVELS.length - 1, 2),
         endSound: whole(stored.endSound, 2, 0),
         endLevel: whole(stored.endLevel, LEVELS.length - 1, 2),
+        limit: whole(stored.limit, TIME_LIMITS.length - 1, TIME_LIMITS.length - 1),
+        reconnect: whole(stored.reconnect, 1, 0),
+        announce: whole(stored.announce, 1, 0),
+        parkTold: whole(stored.parkTold, 1, 0), /* the background warning was given */
         /* when the node directory was last checked */
         dbChecked: whole(stored.dbChecked, Number.MAX_SAFE_INTEGER, 0)
     };
@@ -328,7 +337,7 @@ function configString() {
     return [configRevision, settings.audio.duck + ',' + settings.audio.volume,
         [settings.keySound, LEVELS[settings.keyLevel], settings.endSound,
             LEVELS[settings.endLevel]].join(','),
-        settings.codecs.filter(enabled).join(',')].join('|');
+        settings.codecs.filter(enabled).join(','), TIME_LIMITS[settings.limit]].join('|');
 }
 
 /* The user changed something the DSP uses. */
@@ -369,6 +378,7 @@ function statusText() {
     if (num('tx') !== TX_IDLE) return 'Keying';
     if (num('rx')) return 'Receiving';
     if (num('ready')) return 'Connected';
+    if (num('link') === LINK_IDLE && retryPending()) return 'Retry in ' + retrySeconds() + ' s';
     return ['Idle', 'Logging in', 'Calling', 'Checking', 'Joining'][num('link')] || 'Idle';
 }
 
@@ -391,6 +401,7 @@ function pollStatus() {
     pollRecording();
     checkRequests();
     pollLink();
+    pollMessage();
     if (!seen) {
         seen = { ev: num('ev'), ready: num('ready'), rel: num('rel'), link: num('link') };
         return;
@@ -406,9 +417,9 @@ function pollStatus() {
         seen.ev = num('ev');
         if (num('link') === LINK_IDLE) {
             releaseAll();
-            say(status.msg || 'Disconnected');
+            callEnded(status.msg || 'Disconnected');
         } else if (num('link') === LINK_PREPARING &&
-            (seen.link === LINK_IDLE || status.node !== seen.node)) {
+            (seen.link === LINK_IDLE || status.node !== seen.node) && !retryPending()) {
             /* not again when the node refuses a codec and the next is tried */
             say('Connecting to ' + speakNode(status.node));
         }
@@ -418,6 +429,7 @@ function pollStatus() {
     if (num('ready') !== seen.ready) {
         seen.ready = num('ready');
         if (seen.ready) {
+            callStarted(status.node);
             addRecent(status.node);
             say('Connected to ' + speakNode(status.node) + ', ' +
                 codecName(status.codec, true) + (muted ? ', muted' : ''));

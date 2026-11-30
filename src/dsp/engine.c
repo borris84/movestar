@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -116,8 +117,10 @@ struct mv_engine {
     mv_ring_t dtmf;
     char dtmf_store[DTMF_QUEUE];
     atomic_uint who_wanted;
-    mv_board_t links, who;
+    mv_board_t links, who, message;
     char links_text[MV_LINKS_MAX], who_text[MV_WHO_TEXT_MAX];
+    char message_text[MV_MESSAGE_MAX];
+    unsigned messages; /* received since the engine began */
     mv_stats_t stats_buf[2];
     atomic_uint stats_active;
     /* engine thread only */
@@ -390,12 +393,30 @@ static void on_keyed_answer(mv_engine_t *e, const char *text) {
     e->answer[at].seconds = seconds > 9999999 ? 9999999 : seconds;
 }
 
+/* "M <from> <to> <text>". A node passes these along to every link, so only
+ * those for us, or for everyone ("0"), are kept. */
+static void on_message(mv_engine_t *e, const char *text) {
+    char from[16], to[16];
+    int at = 0;
+    if (sscanf(text, "M %15s %15s %n", from, to, &at) != 2 || !at || !text[at]) return;
+    if (strcmp(to, "0") != 0 && strcasecmp(to, e->callsign) != 0) return;
+    char out[MV_MESSAGE_MAX];
+    /* the count makes the same words sent twice count as two messages */
+    int n = snprintf(out, sizeof(out), "%u|%s|%s", ++e->messages, from, text + at);
+    if (n < 0) return;
+    for (char *c = out; *c; c++)
+        if ((unsigned char)*c < 32 || *c == 127) *c = ' ';
+    mv_board_write(&e->message, out);
+}
+
 static void on_text(void *ctx, const char *text) {
     mv_engine_t *e = ctx;
     if (text[0] == 'L' && (text[1] == ' ' || text[1] == '\0'))
         mv_board_write(&e->links, text[1] ? text + 2 : "");
     else if (text[0] == 'K' && text[1] == ' ')
         on_keyed_answer(e, text);
+    else if (text[0] == 'M' && text[1] == ' ')
+        on_message(e, text);
     else if (strcmp(text, "!!DISCONNECT!!") == 0)
         elog(e, "node announced a disconnect");
 }
@@ -411,6 +432,7 @@ static void close_call(mv_engine_t *e) {
     e->tx_fill = 0;
     end_remote_over(e);
     mv_board_write(&e->links, "");
+    mv_board_write(&e->message, "");
 }
 
 static void publish_stats(mv_engine_t *e, uint64_t now) {
@@ -964,6 +986,11 @@ static void *engine_main(void *arg) {
             e->status.links_version = version;
             e->status_dirty = 1;
         }
+        version = mv_board_version(&e->message);
+        if (version != e->status.message_version) {
+            e->status.message_version = version;
+            e->status_dirty = 1;
+        }
         if (e->status.rx && now - e->last_voice_ms > RX_SILENCE_MS) end_remote_over(e);
         play(e, now);
         atomic_store(&e->rx_active, e->playing || e->status.rx);
@@ -1001,6 +1028,7 @@ mv_engine_t *mv_engine_create(const char *module_dir, void (*log)(const char *ms
     mv_ring_init(&e->side, e->side_store, sizeof(int16_t), SIDE_SAMPLES);
     mv_ring_init(&e->sent, e->sent_store, sizeof(int16_t), SIDE_SAMPLES);
     mv_board_init(&e->links, e->links_text, sizeof(e->links_text));
+    mv_board_init(&e->message, e->message_text, sizeof(e->message_text));
     mv_board_init(&e->who, e->who_text, sizeof(e->who_text));
     e->stats_buf[0].rtt_ms = e->stats_buf[1].rtt_ms = -1;
     mv_iax_callbacks_t cb = {e, on_send, on_voice, on_remote_key, on_text};
@@ -1154,6 +1182,11 @@ void mv_engine_dtmf(mv_engine_t *e, char digit) {
 
 void mv_engine_who(mv_engine_t *e, unsigned id) {
     if (id) atomic_store(&e->who_wanted, id);
+}
+
+int mv_engine_message(mv_engine_t *e, char *out, size_t cap) {
+    unsigned version;
+    return mv_board_read(&e->message, out, cap, &version);
 }
 
 int mv_engine_links(mv_engine_t *e, char *out, size_t cap, unsigned *version) {

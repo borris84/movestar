@@ -64,9 +64,10 @@ function done() {
     return action('Done', () => goBack());
 }
 
-function submenu(label, view) {
+function submenu(label, view, spokenLabel) {
     return {
         label: () => label,
+        spokenLabel: spokenLabel,
         value: () => '>',
         spoken: () => '',
         click: () => openView(view),
@@ -450,6 +451,43 @@ const SOUND_VIEW = {
     items: () => SOUND_ITEMS
 };
 
+/* ---- options -------------------------------------------------------------- */
+
+function onOff(label, spokenLabel, key, changed) {
+    return {
+        label: () => label,
+        spokenLabel: spokenLabel,
+        value: () => settings[key] ? 'On' : 'Off',
+        click: () => {
+            settings[key] = settings[key] ? 0 : 1;
+            saveSettings();
+            changed();
+        }
+    };
+}
+
+const OPTION_ITEMS = [
+    {
+        label: () => 'Time limit',
+        spokenLabel: 'Transmit time limit',
+        value: () => TIME_LIMITS[settings.limit] + ' s',
+        spoken: () => TIME_LIMITS[settings.limit] + ' seconds',
+        click: () => {
+            settings.limit = (settings.limit + 1) % TIME_LIMITS.length;
+            reconfigure();
+        }
+    },
+    onOff('Reconnect', 'Reconnect a lost connection', 'reconnect', () => cancelRetry()),
+    onOff('Announce', 'Announce nodes and messages', 'announce', () => resetAnnouncements()),
+    done()
+];
+const OPTION_VIEW = {
+    title: () => 'Options',
+    intro: () => 'Options.',
+    footer: ['Click: change', 'Back: done'],
+    items: () => OPTION_ITEMS
+};
+
 /* ---- home ----------------------------------------------------------------- */
 
 const HOME_ITEMS = [
@@ -498,6 +536,7 @@ const HOME_ITEMS = [
     submenu('Recording', RECORD_VIEW),
     submenu('Codecs', CODEC_VIEW),
     submenu('Sounds', SOUND_VIEW),
+    submenu('Options', OPTION_VIEW),
     submenu('Account', ACCOUNT_VIEW),
     {
         label: () => 'Background',

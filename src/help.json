@@ -266,8 +266,33 @@
         "Three low beeps mean",
         "Movestar stopped",
         "transmitting itself,",
-        "for example after 3",
-        "minutes."
+        "for example at the",
+        "time limit, set in",
+        "Options."
+      ]
+    },
+    {
+      "title": "Options",
+      "lines": [
+        "Time limit: the",
+        "longest you can talk",
+        "at once, 30 seconds",
+        "to 3 minutes.",
+        "",
+        "Reconnect: after a",
+        "lost connection, try",
+        "again, five times in",
+        "about 4 minutes.",
+        "Not after either end",
+        "hangs up. Delete",
+        "stops the attempts.",
+        "",
+        "Announce: speaks",
+        "nodes joining and",
+        "leaving, and text",
+        "messages. Busy times",
+        "are summed up. Off",
+        "to begin with."
       ]
     },
     {
@@ -388,7 +413,11 @@
         "return.",
         "",
         "Opening another tool",
-        "disconnects Movestar."
+        "disconnects Movestar.",
+        "",
+        "Reconnect and",
+        "Announce, in Options,",
+        "work here too."
       ]
     }
   ]

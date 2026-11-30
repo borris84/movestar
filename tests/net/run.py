@@ -97,10 +97,12 @@ class Client:
         self.p.stdin.flush()
         return self.p.stdout.readline().rstrip("\n")
 
-    def config(self, codecs):
-        """Codec list in priority order; key sounds on, end sound off."""
+    def config(self, codecs, limit=180):
+        """Codec list in priority order; key sounds on, end sound off; the longest
+        transmission in seconds."""
         Client.revision += 1
-        return self.cmd(f"config {Client.revision}|12,{self.volume}|0,-20,2,-20|{codecs}")
+        return self.cmd(
+            f"config {Client.revision}|12,{self.volume}|0,-20,2,-20|{codecs}|{limit}")
 
     def proc(self, tx=None, rx=None, side=0, duck=1):
         """Processing settings; tx and rx override fields of an all-off chain."""
@@ -399,9 +401,25 @@ def link_tests(ip):
     s = c.until(lambda s: "1998" not in c.get("links"), 45)
     check("DTMF command drops the link again", "1998" not in c.get("links"), c.get("links"))
 
+    def sent(command):
+        ast(command)
+        c.cmd("run 1500")
+        return c.get("message")
+
+    got = sent("rpt sendtext 1999 N0CALL hello to you")
+    check("a text message to our call sign arrives",
+          got == "1|1999|hello to you" and int(c.cmd("run 100").get("ms", "0")) > 0, got)
+    got = sent("rpt sendtext 1999 1998 not for us")
+    check("one for another node is ignored", got == "1|1999|hello to you", got)
+    got = sent("rpt sendall 1999 to everyone")
+    check("one for everyone arrives", got == "2|1999|to everyone", got)
+    got = sent("rpt sendall 1999 to everyone")
+    check("the same words again count as another", got == "3|1999|to everyone", got)
+
     c.cmd("disconnect")
     c.cmd("run 1500")
     check("the list is cleared on disconnect", c.get("links").endswith("|"), c.get("links"))
+    check("and the message", c.get("message") == "", c.get("message"))
     kept = dict(kv.split("=") for kv in c.get("stats").split(";"))
     check("figures stay readable afterwards, and in the totals",
           int(kept["au"]) == up and int(kept["tu"]) == int(kept["wu"]),
@@ -1056,6 +1074,17 @@ def run_tests(ip):
     check("node unkeyed after stall", links().endswith("U"), links())
     c.cmd("stall 0")
     c.cmd("key 0")
+    c.cmd("run 600")
+    c.config("ulaw", limit=10)
+    c.cmd("key 4")
+    s = c.cmd("run 9000")
+    check("transmitting up to the time limit", s.get("tx") == "3", s.get("tx"))
+    s = c.cmd("run 2000")
+    check("the time limit releases the key", s.get("tx") == "0" and s.get("why") == "4",
+          f"tx {s.get('tx')} why {s.get('why')}")
+    check("node unkeyed at the limit", links().endswith("U"), links())
+    c.cmd("key 0")
+    c.config("ulaw")
 
     print("receive")
     n = 8000 * 3
@@ -1147,7 +1176,8 @@ def run_tests(ip):
     try:
         t0 = time.time()
         s = c.until(lambda s: s.get("link") == "0", 60)
-        check("detects the lost connection", s.get("msg") == "Connection lost",
+        check("detects the lost connection",
+              s.get("msg") == "Connection lost" and s.get("failed") == "1",
               f"{s.get('msg')} after {time.time() - t0:.0f} s")
         check("and stops transmitting", s.get("tx") == "0", s.get("tx"))
     finally:

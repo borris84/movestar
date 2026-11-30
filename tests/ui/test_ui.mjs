@@ -55,7 +55,7 @@ const resetDsp = () => Object.assign(dsp, {
     link: 0, ready: 0, rx: 0, failed: 0, ev: 0, node: '', msg: '', tx: 0, txs: 0, rel: 0,
     why: 0, parked: 0, codec: '', buf: 80, cfg: 0, dbs: 0, dbr: 0, sts: 0, str: 0, cfs: 0,
     cfr: 0, pws: 0, pwr: 0, ls: 0, wq: 0, wr: 0, mu: 0, prc: 0, sg: 0,
-    rcv: 0, rec: 0, rs: 0, rf: 0, lp: 0, lo: 0, ch: 0, rv: 0, rr: 0, rd: 0, rn: 0,
+    rcv: 0, rec: 0, rs: 0, rf: 0, lp: 0, lo: 0, ch: 0, rv: 0, rr: 0, rd: 0, rn: 0, ms: 0,
 });
 resetDsp();
 
@@ -81,7 +81,7 @@ const hostSet = (k, v) => {
 /* What the pretend DSP's file worker does. */
 const server = {
     directory: null, stats: {}, saveResult: 1,
-    links: '0|', who: 1, talkers: '', figures: '',
+    links: '0|', who: 1, talkers: '', figures: '', message: '',
 };
 const JOBS = {
     save_config: { id: 'cfs', result: 'cfr', run: (body) => {
@@ -143,6 +143,7 @@ Object.assign(globalThis, {
         if (key === 'links') return server.links;
         if (key === 'who') return server.talkers;
         if (key === 'stats') return server.figures;
+        if (key === 'message') return server.message;
         assert.equal(key, 'status');
         return Object.entries(dsp).map(([k, v]) => k + '=' + v).join(';');
     },
@@ -688,7 +689,7 @@ startAt({ callsign: 'n0call', favorites: '506316 | n2dyi portable\n55553 | 70cm 
 assert.equal(spoken[0], 'Movestar. node 5 0 6 3 1 6, N2DYI, N2DYI portable');
 goto(1); click();
 assert.equal(last(), 'Node: 5 5 5 5 3, Parrot+, 70cm 9A1AA/P');
-goto(11); click();
+goto(12); click();
 assert.match(last(), /Call sign: N0CALL$/);
 click();
 assert.match(last(), /Now: N0CALL$/);
@@ -766,7 +767,7 @@ assert.equal(leds[75], 0);
 
 /* account: call sign */
 startAt({ favorites: '2000' }, { password: false });
-goto(11); click(); tick();
+goto(12); click(); tick();
 assert.match(last(), /^Account\. Call sign: not set/);
 click();
 typePads('n0', true);
@@ -814,7 +815,7 @@ assert.equal(lastWrite('save_password'), undefined);
 
 /* with Schwung's debug log on, speaking a password records it: warn first */
 startAt({ callsign: 'N0CALL' }, { log: true });
-goto(11); click(); turnTo('Password'); wheelClick();
+goto(12); click(); turnTo('Password'); wheelClick();
 assert.match(last(), /^Warning\..*including each password character.*Done$/);
 wheelClick(); /* the first choice backs out */
 assert.equal(last(), 'Password: Saved');
@@ -864,7 +865,7 @@ assert.equal(files[CONFIG], '{"callsign":');
 
 /* the directory can be updated by hand */
 startAt({ callsign: 'N0CALL' });
-goto(11); click(); turnTo('Node directory');
+goto(12); click(); turnTo('Node directory');
 assert.equal(last(), 'Node directory: 6 nodes. Click to update');
 n = spoken.length;
 wheelClick(); tick();
@@ -1221,7 +1222,7 @@ tick();
 assert.equal(chainValue('tx', 'gain'), 0);
 
 /* the equaliser page, and the knobs following the page */
-openItem('EQ settings');
+openItem('Equalizer settings');
 assert.match(last(), /^Microphone equalizer\. Low frequency: 120 hertz$/);
 touch(0);
 assert.equal(last(), 'Low frequency: 120 hertz');
@@ -1551,7 +1552,7 @@ dsp.ch = 0; tick();
 cc(CAPTURE);
 assert.match(last(), /turned off/);
 /* the record button works on the keyboard too */
-goto(11); click(); turnTo('Call sign'); wheelClick();
+goto(12); click(); turnTo('Call sign'); wheelClick();
 mark = writes.length;
 cc(REC);
 assert.deepEqual(sinceWrites(mark, 'record'), ['1']);
@@ -1571,6 +1572,309 @@ assert.match(spokenSince(0), /Not connected.*\. Recording/);
 online();
 cc(118); tick();
 assert.match(spokenSince(0), /recording, 2 minutes 5 seconds/);
+
+/* ---- reconnecting, announcements and options ------------------------------ */
+
+const OPTIONS = 11; /* on the home menu */
+const options = () => { cc(BACK); goHome(); goto(OPTIONS); click(); };
+/* Back from anywhere to the home menu, without parking. */
+function goHome() {
+    for (let i = 0; i < 5 && !last().startsWith('Status'); i++) {
+        const before = suspended;
+        globalThis.onMidiMessageInternal([0xB0, 43, 127]); /* Quick connect */
+        cc(BACK);
+        goto(0);
+        assert.equal(suspended, before);
+    }
+}
+const wait = (seconds) => { for (let i = 0; i < seconds * 4; i++) tick(250); };
+const saved = () => JSON.parse(files[SETTINGS]);
+const limitSent = () => configParts(lastWrite('config'))[4];
+const lose = (why = 'Connection lost', failed = 1) => {
+    Object.assign(dsp, { link: 0, ready: 0, failed: failed, msg: why, ev: dsp.ev + 1 });
+    tick();
+};
+const calling = (node = '506316') => {
+    Object.assign(dsp, { link: 1, ready: 0, failed: 0, msg: '', node: node, ev: dsp.ev + 1 });
+    tick();
+};
+const answered = () => {
+    Object.assign(dsp, { link: 4, ready: 1, codec: 'ulaw', ev: dsp.ev + 1 });
+    tick();
+};
+const connects = () => writes.filter((w) => w[0] === 'connect').map((w) => w[1]);
+
+/* the options, off to begin with, and the transmit limit */
+startAt({ callsign: 'N0CALL' });
+assert.equal(limitSent(), '180');
+goto(OPTIONS);
+assert.equal(last(), 'Options');
+click();
+assert.equal(last(), 'Options. Transmit time limit: 180 seconds');
+click();
+assert.equal(last(), 'Transmit time limit: 30 seconds');
+assert.equal(limitSent(), '30');
+turn(1);
+assert.equal(last(), 'Reconnect a lost connection: Off');
+turn(1);
+assert.equal(last(), 'Announce nodes and messages: Off');
+assert.equal(saved().limit, 0);
+startAt({ callsign: 'N0CALL' }, { settings: { limit: 2, reconnect: 1, announce: 1 } });
+assert.equal(limitSent(), '90');
+startAt({ callsign: 'N0CALL' }, { settings: { limit: 9, reconnect: 'x', announce: 5 } });
+assert.equal(limitSent(), '180');
+goto(OPTIONS); click(); turn(1);
+assert.equal(last(), 'Reconnect a lost connection: Off');
+
+/* off: a lost connection is only reported */
+startAt({ callsign: 'N0CALL' });
+calling(); answered();
+writes.length = 0;
+lose();
+assert.equal(last(), 'Connection lost');
+wait(200);
+assert.deepEqual(connects(), []);
+
+/* on: five attempts with growing gaps, spoken once at each end */
+const lostWithReconnect = () => {
+    startAt({ callsign: 'N0CALL' }, { settings: { reconnect: 1 } });
+    calling(); answered();
+    writes.length = 0;
+    spoken.length = 0;
+    lose();
+};
+lostWithReconnect();
+assert.equal(last(), 'Connection lost. Reconnecting in 3 seconds');
+tick();
+cc(SAMPLE);
+assert.match(spoken.join(' | '), /Waiting to reconnect to node 5 0 6 3 1 6/);
+cc(BACK);
+spoken.length = 0;
+const gaps = [];
+for (let attempt = 0; attempt < 5; attempt++) {
+    let waited = 0;
+    const had = connects().length;
+    while (connects().length === had && waited < 200) { tick(250); waited += 0.25; }
+    gaps.push(Math.round(waited));
+    calling();
+    lose('Network error');
+}
+assert.deepEqual(connects(), Array(5).fill('506316'));
+assert.ok(gaps[1] >= 9 && gaps[1] <= 11 && gaps[2] >= 29 && gaps[2] <= 31 &&
+    gaps[3] >= 59 && gaps[3] <= 61 && gaps[4] >= 119 && gaps[4] <= 121, String(gaps));
+assert.deepEqual(spoken.filter((t) => /Connecting|Network|reconnect/i.test(t)),
+    ['Could not reconnect to node 5 0 6 3 1 6, N2DYI. Network error']);
+wait(200);
+assert.equal(connects().length, 5);
+
+/* an attempt that succeeds ends it, and the next loss starts afresh */
+lostWithReconnect();
+wait(4);
+assert.deepEqual(connects(), ['506316']);
+calling(); answered();
+assert.match(last(), /^Connected to node 5 0 6 3 1 6, N2DYI, mu law$/);
+wait(200);
+assert.equal(connects().length, 1);
+lose();
+assert.equal(last(), 'Connection lost. Reconnecting in 3 seconds');
+
+/* a refusal ends the attempts */
+lostWithReconnect();
+wait(4);
+calling();
+lose('Login rejected');
+assert.equal(last(), 'Could not reconnect to node 5 0 6 3 1 6, N2DYI. Login rejected');
+wait(200);
+assert.equal(connects().length, 1);
+
+/* not after a hang-up at either end, or a call that never came up */
+for (const [why, failed] of [['Disconnected by node', 0], ['Disconnected', 0],
+    ['Node refused the connection', 1]]) {
+    startAt({ callsign: 'N0CALL' }, { settings: { reconnect: 1 } });
+    calling(); answered();
+    writes.length = 0;
+    lose(why, failed);
+    assert.equal(last(), why);
+    wait(10);
+    assert.deepEqual(connects(), [], why);
+}
+startAt({ callsign: 'N0CALL' }, { settings: { reconnect: 1 } });
+calling();
+writes.length = 0;
+lose();
+wait(10);
+assert.deepEqual(connects(), []);
+
+/* Delete cancels; so do connecting elsewhere and switching it off */
+lostWithReconnect();
+cc(DEL);
+assert.equal(last(), 'Reconnect cancelled');
+wait(10);
+assert.deepEqual(connects(), []);
+lostWithReconnect();
+cc(UNDO);
+tick();
+assert.deepEqual(connects(), ['506316']);
+wait(10);
+assert.equal(connects().length, 1);
+lostWithReconnect();
+goto(OPTIONS); click(); turn(1); click();
+assert.equal(last(), 'Reconnect a lost connection: Off');
+wait(10);
+assert.deepEqual(connects(), []);
+
+/* it carries on in the background, and is spoken there */
+lostWithReconnect();
+globalThis.overtakeParked = true;
+wait(4);
+assert.deepEqual(connects(), ['506316']);
+calling(); answered();
+assert.match(last(), /^direct:Connected to node/);
+globalThis.overtakeParked = false;
+
+/* the first trip to the background warns, once */
+startAt({ callsign: 'N0CALL' });
+goHome();
+cc(BACK);
+assert.equal(last(), 'Movestar in background. Opening another tool disconnects it');
+globalThis.onResume();
+cc(BACK);
+assert.equal(last(), 'Movestar in background');
+assert.equal(saved().parkTold, 1);
+
+/* announcements: off by default */
+const joinAndLeave = (extra) => {
+    startAt({ callsign: 'N0CALL' }, { settings: extra });
+    Object.assign(server, { links: '0|', message: '' });
+    calling(); answered();
+    setLinks('T2000');
+    tick();
+    wait(8);
+    spoken.length = 0;
+};
+const news = () => spoken.filter((t) => / (dis)?connected$|Message/.test(t));
+joinAndLeave({});
+setLinks('T2000,T506318');
+wait(20);
+server.message = '1|2000|net starts soon';
+dsp.ms++;
+wait(5);
+assert.deepEqual(news(), []);
+/* but it can still be read */
+cc(SAMPLE);
+turnTo('Message from node 2 0 0 0, WB6NIL: net starts soon');
+cc(BACK);
+
+/* on: joins and departures, named when few and counted when many */
+joinAndLeave({ announce: 1 });
+setLinks('T2000,T506318,TW1AW,CK1ABC');
+wait(2);
+assert.deepEqual(news(), [], 'gathered first');
+wait(3);
+assert.deepEqual(news(), ['node 5 0 6 3 1 8, N2DYI and W1AW connected']);
+/* not again too soon; a connection still being made is not there yet */
+setLinks('T506318,TW1AW,TK1ABC');
+wait(4);
+assert.equal(news().length, 1);
+wait(8);
+assert.equal(news()[1], 'K1ABC connected. node 2 0 0 0, WB6NIL disconnected');
+setLinks('T1001,T1002,T1003,T1004');
+wait(15);
+assert.equal(news()[2], '4 nodes connected. 3 nodes disconnected');
+/* someone who drops out and is straight back is not news */
+setLinks('T1001,T1002,T1003');
+tick();
+setLinks('T1001,T1002,T1003,T1004');
+wait(15);
+assert.equal(news().length, 3);
+/* a shortened list proves nothing */
+setLinks('T1001,R000000');
+wait(15);
+setLinks('T1001,T1002,T1003,T1004');
+wait(15);
+assert.equal(news().length, 3);
+/* held while transmitting */
+dsp.tx = 3;
+setLinks('T1001,T1002,T1003');
+wait(10);
+assert.equal(news().length, 3);
+dsp.tx = 0;
+wait(2);
+assert.equal(news().length, 4);
+/* the list a node sends on connecting is not news */
+lose('Disconnected', 0);
+setLinks('');
+tick();
+calling('2000'); answered();
+setLinks('T506316,T506318,T1001');
+wait(15);
+assert.equal(news().length, 4);
+/* messages, to the node's number or a call sign */
+server.message = '2|w1aw|calling k1abc';
+dsp.ms++;
+wait(2);
+assert.equal(news()[4], 'Message from W1AW: calling K1ABC');
+globalThis.overtakeParked = true;
+server.message = '3|2000|good night';
+dsp.ms++;
+wait(2);
+assert.equal(news()[5], 'direct:Message from node 2 0 0 0, WB6NIL: good night');
+globalThis.overtakeParked = false;
+
+/* ---- a walk through every screen, listening -------------------------------- */
+
+startAt({ callsign: 'N0CALL', favorites: '2000 | Hub\n55553 | Parrot', speed_dials: '1=2000' },
+    { settings: { reconnect: 1 } });
+Object.assign(server, { links: '0|', message: '1|2000|hello', figures: '' });
+calling(); answered();
+setLinks('T2000,R506318,TW1AW');
+dsp.ms++;
+wait(1);
+const transcript = [];
+/* every item of the screen that is open, from the top */
+const listen = (where) => {
+    for (let i = 0; i < 80; i++) turn(-1);
+    turn(1); turn(-1);
+    const heard = [last()];
+    for (let i = 0; i < 80; i++) {
+        const before = spoken.length;
+        turn(1);
+        if (spoken.length === before) break;
+        heard.push(last());
+    }
+    for (const text of heard) {
+        assert.ok(text && text.trim(), where + ': silent item');
+        assert.ok(!/\bnode \d{4,7}\b/i.test(text), where + ': node number read whole: ' + text);
+        assert.ok(!/[|<>{}]|\bundefined\b/.test(text), where + ': ' + text);
+        assert.ok(!/\d ?(dB|ms|kB|MB)\b/.test(text), where + ': unit not spelled out: ' + text);
+    }
+    transcript.push('## ' + where, ...heard);
+};
+const visit = (path) => {
+    goHome();
+    for (const name of path) openItem(name);
+    listen(path.join(' > ') || 'Home');
+};
+for (const path of [[], ['Quick connect'], ['Quick connect', 'Recent'],
+    ['Quick connect', 'Favorites'], ['Link'], ['Link', 'Nodes'], ['Link', 'Where am I'],
+    ['Link', 'Statistics'], ['Link', 'DTMF keypad'], ['Audio'], ['Audio', 'Microphone'],
+    ['Audio', 'Incoming'],
+    ['Audio', 'Microphone', 'Equalizer settings'], ['Audio', 'Microphone', 'Compressor settings'],
+    ['Audio', 'Incoming', 'Equalizer settings'], ['Audio', 'Incoming', 'Compressor settings'],
+    ['Audio', 'Sidetone'], ['Recording'], ['Codecs'], ['Sounds'], ['Options'], ['Account']]) {
+    visit(path);
+}
+goHome(); openItem('Quick connect'); openItem('Favorites'); openItem('node 2 0 0 0');
+listen('Node card');
+/* every knob says what it is when touched */
+goHome();
+for (let knob = 0; knob < 8; knob++) {
+    const before = spoken.length;
+    globalThis.onMidiMessageInternal([0x90, knob, 127]);
+    assert.ok(spoken.length > before, 'knob ' + (knob + 1) + ' is silent');
+    transcript.push('Knob ' + (knob + 1) + ': ' + last());
+}
+if (process.env.MV_TRANSCRIPT) writeFileSync(process.env.MV_TRANSCRIPT, transcript.join('\n'));
 
 assert.ok(!spoken.some((t) => /undefined|NaN|null|\[object/.test(t)));
 console.log('ok');

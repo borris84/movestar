@@ -67,9 +67,9 @@ const MIC_VIEW = audioView('Microphone',
         valueItem(chainParam('tx', 'denoise')),
         valueItem(chainParam('tx', 'gain', 'Mic gain', 'Microphone gain')),
         valueItem(chainParam('tx', 'eqOn')),
-        submenu('EQ settings', MIC_EQ_VIEW),
+        submenu('EQ settings', MIC_EQ_VIEW, 'Equalizer settings'),
         valueItem(chainParam('tx', 'compOn')),
-        submenu('Comp settings', MIC_COMP_VIEW),
+        submenu('Comp settings', MIC_COMP_VIEW, 'Compressor settings'),
         action('Reset', () => resetChain('tx', 'Microphone'))
     ]);
 
@@ -80,9 +80,9 @@ const RX_VIEW = audioView('Incoming', 'Incoming audio processing.', [
     valueItem(chainParam('rx', 'agcM')),
     valueItem(chainParam('rx', 'gain')),
     valueItem(chainParam('rx', 'eqOn')),
-    submenu('EQ settings', RX_EQ_VIEW),
+    submenu('EQ settings', RX_EQ_VIEW, 'Equalizer settings'),
     valueItem(chainParam('rx', 'compOn')),
-    submenu('Comp settings', RX_COMP_VIEW),
+    submenu('Comp settings', RX_COMP_VIEW, 'Compressor settings'),
     valueItem(chainParam('rx', 'limOn')),
     valueItem(chainParam('rx', 'lim')),
     action('Reset', () => resetChain('rx', 'Incoming'))

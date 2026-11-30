@@ -7,7 +7,13 @@ function park() {
     }
     releaseAll();
     entryClose();
-    speakNow('Movestar in background');
+    if (settings.parkTold) {
+        speakNow('Movestar in background');
+    } else { /* said once: it is easy to lose the connection by surprise */
+        speakNow('Movestar in background. Opening another tool disconnects it');
+        settings.parkTold = 1;
+        saveSettings();
+    }
     host_suspend_overtake();
 }
 
@@ -35,7 +41,8 @@ function updateLeds(force) {
     }
     setButtonLED(MovePlay, tx ? WhiteLedBright : ready && !entry ? WhiteLedDim : WhiteLedOff,
         force);
-    setButtonLED(MoveDelete, busy || entry ? WhiteLedDim : WhiteLedOff, force);
+    setButtonLED(MoveDelete, busy || entry || retryPending() ? WhiteLedDim : WhiteLedOff,
+        force);
     [MoveRow1, MoveRow2, MoveRow3, MoveRow4].forEach((button) =>
         setButtonLED(button, entry ? Black : AzureBlue, force));
     setButtonLED(MoveSample, entry ? Black : LightGrey, force);
@@ -111,6 +118,7 @@ globalThis.init = function () {
     later = null;
     speechUntil = 0;
     resetLinkState();
+    resetNews();
     saveDueAt = 0;
     lastProcAt = 0;
     lastRecAt = 0;
@@ -168,6 +176,8 @@ globalThis.tick = function () {
     }
     if (waiting.length && !onAir()) speakNow(waiting.splice(0).join('. '));
     sayLater();
+    retryIfDue();
+    sayNews();
     saveIfDue();
     watchHeadphones();
     if (!globalThis.overtakeParked) {

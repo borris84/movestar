@@ -19,6 +19,8 @@
 /* The UI repeats its report about every 200 ms. Silence this long means it has
  * stalled or died, and a held or latched key must not stay on the air. */
 #define UI_STALL_FRAMES (MV_PTT_RATE * 3 / 2)
+/* the longest transmission that can be set, and the default: app_rpt's totime */
+#define TX_LIMIT_SECONDS ((int)(MV_PTT_TIMEOUT_FRAMES / MV_PTT_RATE))
 
 /* End-of-over sound styles, in the order the UI offers them. */
 enum { END_BEEP = 0, END_CHIRP, END_OFF, END_STYLES };
@@ -36,6 +38,7 @@ typedef struct {
     atomic_int muted;
     atomic_int speaker; /* the built-in speaker is in use */
     atomic_int volume_db, duck_db;
+    atomic_int tx_limit; /* seconds */
     atomic_int sidetone_on, duck_on_tx;
     _Atomic float sidetone_gain;
     atomic_uint proc_rev, rec_rev;
@@ -86,6 +89,7 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     atomic_store(&m->duck_on_tx, 1);
     atomic_store(&m->key_db, -20);
     atomic_store(&m->end_db, -20);
+    atomic_store(&m->tx_limit, TX_LIMIT_SECONDS);
     atomic_store(&m->host_state_age, UI_STALL_FRAMES + 1);
     const char *dir = module_dir ? module_dir : ".";
     m->engine = mv_engine_create(dir, mv_log);
@@ -125,13 +129,14 @@ static int within(int v, int low, int high, int fallback) {
     return v >= low && v <= high ? v : fallback;
 }
 
-/* "revision|background cut dB,volume dB|key style,key dB,end style,end dB|codec,..." */
+/* "revision|background cut dB,volume dB|key style,key dB,end style,end dB|codec,...
+ * |longest transmission, seconds" */
 static void configure(movestar_t *m, const char *val) {
     unsigned rev;
-    int duck, volume, ks, kdb, es, edb;
+    int duck, volume, ks, kdb, es, edb, limit = TX_LIMIT_SECONDS;
     char codecs[64];
-    if (sscanf(val, "%u|%d,%d|%d,%d,%d,%d|%63s", &rev, &duck, &volume, &ks, &kdb, &es, &edb,
-               codecs) != 8)
+    if (sscanf(val, "%u|%d,%d|%d,%d,%d,%d|%63[^|]|%d", &rev, &duck, &volume, &ks, &kdb, &es,
+               &edb, codecs, &limit) < 8)
         return;
     mv_codec_list_t list = mv_codec_list_parse(codecs);
     if (!list.count) return;
@@ -142,6 +147,7 @@ static void configure(movestar_t *m, const char *val) {
     atomic_store(&m->key_db, within(kdb, -40, -6, -20));
     atomic_store(&m->end_style, within(es, 0, END_STYLES - 1, 0));
     atomic_store(&m->end_db, within(edb, -40, -6, -20));
+    atomic_store(&m->tx_limit, within(limit, 10, TX_LIMIT_SECONDS, TX_LIMIT_SECONDS));
     atomic_store(&m->config_rev, rev);
 }
 
@@ -263,7 +269,7 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
                      "tx=%d;txs=%u;rel=%u;why=%u;parked=%d;cfg=%u;"
                      "dbs=%u;dbr=%d;sts=%u;str=%d;cfs=%u;cfr=%d;pws=%u;pwr=%d;"
                      "ls=%u;wq=%u;wr=%d;mu=%d;prc=%u;sg=%d;"
-                     "rcv=%u;rec=%d;rs=%d;rf=%d;lp=%d;lo=%d;ch=%d;rv=%u;rr=%d;rd=%d;rn=%d",
+                     "rcv=%u;rec=%d;rs=%d;rf=%d;lp=%d;lo=%d;ch=%d;rv=%u;rr=%d;rd=%d;rn=%d;ms=%u",
                      (int)s.link, s.ready, s.rx, s.failed, s.event, s.node, s.message,
                      codec ? codec->key : "", s.buffer_ms,
                      atomic_load(&m->tx_state),
@@ -278,7 +284,7 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
                      atomic_load(&m->proc_rev), atomic_load(&m->side_open),
                      atomic_load(&m->rec_rev), rec.recording, rec.seconds, rec.files,
                      rec.replaying, rec.replay_seconds, rec.held_seconds, rec.event,
-                     rec.result, rec.result_seconds, rec.result_files);
+                     rec.result, rec.result_seconds, rec.result_files, s.message_version);
     } else if (strcmp(key, "links") == 0) { /* "version|T2000,R2001" */
         /* the list is written after its version, which is not yet known */
         const int room = 12;
@@ -291,6 +297,8 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
         memmove(buf + h, buf + room, (size_t)len + 1);
         memcpy(buf, head, (size_t)h);
         n = h + len;
+    } else if (strcmp(key, "message") == 0) { /* "count|from|text" */
+        n = mv_engine_message(m->engine, buf, (size_t)buf_len);
     } else if (strcmp(key, "who") == 0) { /* "node,keyed,seconds;..." */
         n = mv_engine_who_answers(m->engine, buf, (size_t)buf_len);
     } else if (strcmp(key, "stats") == 0) {
@@ -338,6 +346,7 @@ static void render_block(void *instance, int16_t *out, int frames) {
 
     m->ptt.style = (mv_key_style_t)atomic_load(&m->key_style);
     m->ptt.level_db = atomic_load(&m->key_db);
+    m->ptt.timeout_frames = (uint32_t)atomic_load(&m->tx_limit) * MV_PTT_RATE;
     float tone[MV_BLOCK_MAX];
     mv_ptt_out_t p = mv_ptt_block(&m->ptt, atomic_load(&m->key_id), hold, frames, tone);
 

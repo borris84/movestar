@@ -8,7 +8,8 @@ tried against a node; see `docs/PHASE2-RESULTS.md`. Phase 3 passed live testing
 (`docs/PHASE3-RESULTS.md`). Phase 4 passed live testing
 (`docs/PHASE4-RESULTS.md`). Phase 5 was reported good in live use
 (`docs/PHASE5-RESULTS.md`). Phase 6 is complete; recordings load into a Move
-set, and a few live checks stay open (`docs/PHASE6-RESULTS.md`). Everything still marked
+set, and a few live checks stay open (`docs/PHASE6-RESULTS.md`). Phase 7 is built, with live checks
+pending (`docs/PHASE7-RESULTS.md`). Everything still marked
 **[VERIFY]** needs a hardware or live-network test before code depends on it.
 
 ---
@@ -353,7 +354,8 @@ f / gain / Q, compressor parameters, and so on).
   with a warning tone and an announcement. Matters with latching PTT.
 - Latched PTT **auto-unkeys when the module is suspended**, because the PTT
   control isn't reachable from Move's own screens.
-- An optional **auto-reconnect** after a dropped connection (off by default).
+- An optional **auto-reconnect** after a dropped connection (off by default):
+  five attempts over about four minutes, never after either end hangs up.
 
 ---
 
@@ -447,9 +449,10 @@ There are two independent recording features:
   pronounces best (tested on the Move; spelling the letters apart sounded odd).
   NATO phonetics could be an optional setting later.
 - **Status announcements** (setting, **off** by default): node connected or
-  disconnected (from `L` diffs), own connect/disconnect/failure, TX timeout,
-  incoming text messages, sidetone auto-mute. Rate-limited and merged
-  ("3 nodes connected") so a hub's churn doesn't flood the speech queue.
+  disconnected (from `L` diffs) and incoming text messages. Rate-limited and
+  merged ("3 nodes connected") so a hub's churn doesn't flood the speech queue.
+  Own connect/disconnect/failure, TX timeout and sidetone auto-mute are always
+  spoken (`docs/PHASE7-RESULTS.md`).
 - Help (`help.json`) covers every control.
 
 ---

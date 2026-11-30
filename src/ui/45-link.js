@@ -67,6 +67,7 @@ function readLinks() {
     links = next.list;
     linksCut = next.cut;
     linksSeen = Number(String(raw).slice(0, bar));
+    noteLinks(next);
     if (key) {
         const at = items().findIndex((i) => i.key === key);
         if (at >= 0) frame().selected = at;

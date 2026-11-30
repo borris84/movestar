@@ -31,6 +31,7 @@ typedef struct {
     int buffer_ms; /* receive delay target */
     uint32_t event; /* increments whenever link or message changes */
     unsigned links_version;   /* changes with the node's link list */
+    unsigned message_version; /* changes with the last text message */
     unsigned who_id;          /* the last finished talker query */
     int who_result;           /* mv_who_t */
     char node[16];
@@ -65,6 +66,7 @@ typedef enum {
 #define MV_WHO_MAX 64
 #define MV_LINKS_MAX 32768
 #define MV_WHO_TEXT_MAX 1600
+#define MV_MESSAGE_MAX 256
 
 typedef struct mv_engine mv_engine_t;
 
@@ -104,6 +106,9 @@ void mv_engine_who(mv_engine_t *e, unsigned id);
  * text is changing at this moment or does not fit. */
 int mv_engine_links(mv_engine_t *e, char *out, size_t cap, unsigned *version);
 int mv_engine_who_answers(mv_engine_t *e, char *out, size_t cap);
+/* audio. The last text message sent to us or to everyone during this call, as
+ * "count|from|text"; empty if none. Returns as mv_engine_links does. */
+int mv_engine_message(mv_engine_t *e, char *out, size_t cap);
 /* audio */
 void mv_engine_stats(mv_engine_t *e, mv_stats_t *out);
 /* audio. Fills mono with received audio, padded with silence. */
