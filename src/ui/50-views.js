@@ -495,6 +495,7 @@ const HOME_ITEMS = [
         }
     },
     submenu('Audio', AUDIO_VIEW),
+    submenu('Recording', RECORD_VIEW),
     submenu('Codecs', CODEC_VIEW),
     submenu('Sounds', SOUND_VIEW),
     submenu('Account', ACCOUNT_VIEW),

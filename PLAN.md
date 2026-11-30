@@ -7,7 +7,8 @@ Status 2026-11-29: Phases 0, 1 and 2 are complete, except that Opus has not been
 tried against a node; see `docs/PHASE2-RESULTS.md`. Phase 3 passed live testing
 (`docs/PHASE3-RESULTS.md`). Phase 4 passed live testing
 (`docs/PHASE4-RESULTS.md`). Phase 5 was reported good in live use
-(`docs/PHASE5-RESULTS.md`). Everything still marked
+(`docs/PHASE5-RESULTS.md`). Phase 6 is complete; recordings load into a Move
+set, and a few live checks stay open (`docs/PHASE6-RESULTS.md`). Everything still marked
 **[VERIFY]** needs a hardware or live-network test before code depends on it.
 
 ---
@@ -401,7 +402,8 @@ through the `overtake_dsp:` param channel.
 
 - **Folder:** `/data/UserData/UserLibrary/Samples/Movestar/`, where Move's
   sample browser can import from. (The `Samples` folder exists on the Move.)
-- **Format:** 16-bit WAV, 44.1 kHz mono (Move-native, imports cleanly).
+- **Format:** 16-bit mono WAV at the codec's sample rate (8, 16 or 48 kHz), or
+  at 44.1 kHz if chosen. Move loads low-rate files.
 There are two independent recording features:
 
 - **Record button: live recording.** Press to start, press again to stop.
@@ -412,6 +414,9 @@ There are two independent recording features:
   last N minutes (default 5). Pressing Capture saves it to its own file.
   It works whether or not a live recording is running, and doesn't touch it.
 
+- **Transmission boundaries:** an app_rpt node stays keyed, silent, for some
+  seconds after a station stops, so compressed time, per transmission and replay
+  judge by sound as well as keying (`docs/PHASE6-RESULTS.md`).
 - **Modes (live recording):**
   - *Continuous* (default): real time, silence kept.
   - *Compressed time*: only while someone is transmitting. Gaps between
@@ -419,10 +424,13 @@ There are two independent recording features:
   - *Per transmission*: one file per over. Good for chopping into a session.
 - **Sources:** Incoming only / Incoming + Outgoing (mixed). Outgoing is
   recorded post-limiter (what was sent).
-- **Naming:** `20261129-143502_506317_W1AW.wav`, with an optional `.txt` log
-  of timestamps → talker (from the stats `keyed` field and the `L` lists).
-- Writer thread, files split at 1 hour, and a free-space check before
-  starting. Nothing in the RT thread.
+- **Naming:** `20261129-143502Z_506317_W1AW.wav` (UTC), with an optional
+  `.txt` log of when each side talked. The station talking cannot be named.
+- **A file belongs to one connection** and ends with it. Record stays on; the
+  next connection, also to the same node, starts another. Nothing is written
+  while not connected.
+- Writer thread, files split at 15 minutes (5 to 60), and a stop when under
+  500 MB is free. Nothing in the RT thread.
 
 ---
 
@@ -507,6 +515,8 @@ copied in. The asl-client-examples are a protocol reference only.
   keying as the node sees it, the limiter ceiling and absence of cue tones in the
   node's recording, receive audio, keepalive, disconnect, bad token, call token
   and a vanished node.
+  Seven independent groups, run side by side or by name (`run.py reconnect`;
+  `run.py --list`).
 - **Live:** 506316 (new dialplan) and 506318 (older dialplan), so both token
   validation paths are exercised; both for μ-law, SLIN16 and G.722. Opus needs a
   node with an Opus module. The Docker node covers all codecs but Opus.
@@ -532,7 +542,7 @@ copied in. The asl-client-examples are a protocol reference only.
 | **3 Navigation (done)** | Quick Connect, favorites (on-device + config.json), node DB + search, recents, step speed-dials, text entry, account entry | Connect to any node without a computer |
 | **4 Views (done)** | Connected Nodes (`L`), Stats, talker display, DTMF page, Undo/Mute/Sample | — |
 | **5 Processing (done)** | Gain/EQ/comp on both paths, RNNoise both, AGC incoming, sidetone + gating, duck-on-speaker | CPU within budget |
-| **6 Recording** | 3 modes, sources, Capture buffer, Loop replay | Files import into a Move set |
+| **6 Recording (done)** | 3 modes, sources, Capture buffer, Loop replay | Files import into a Move set |
 | **7 Background & polish** | Background duck, auto-reconnect, TX timeout, announcements, help.json | Screen-reader walkthrough clean |
 | **8 Web** | settings-schema complete; web_ui.html Tool tab (favorites editor + live dashboard) | — |
 | **9 Release** | GitHub Actions build, release.json, README, catalog entry | — |

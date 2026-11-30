@@ -57,12 +57,13 @@ run test_codecs  "${CODEC[@]}" $DSP/limiter.c $DSP/resample.c
 run test_board
 run test_chain   $DSP/chain.c $DSP/limiter.c "$RNNOISE/lib/librnnoise.a"
 run test_choice  $DSP/choice.c "${CODEC[@]}"
+run test_recorder $DSP/recorder.c $DSP/resample.c
 run test_store   $DSP/store.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c $DSP/resolve.c
 run test_audio   $DSP/resample.c $DSP/limiter.c
 run test_jitter  $DSP/jitter.c
 run test_ptt     $DSP/ptt.c $DSP/cue.c
 run test_iax2    $DSP/iax2.c $DSP/md5.c
-run test_plugin  $DSP/chain.c $DSP/levels.c "$RNNOISE/lib/librnnoise.a" $DSP/plugin.c $DSP/engine.c $DSP/ptt.c $DSP/cue.c $DSP/iax2.c $DSP/md5.c \
+run test_plugin  $DSP/chain.c $DSP/levels.c $DSP/recorder.c "$RNNOISE/lib/librnnoise.a" $DSP/plugin.c $DSP/engine.c $DSP/ptt.c $DSP/cue.c $DSP/iax2.c $DSP/md5.c \
                  $DSP/jitter.c $DSP/limiter.c $DSP/resample.c $DSP/resolve.c $DSP/choice.c \
                  $DSP/store.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c \
                  "${CODEC[@]}" tests/host/fake_dialer.c

@@ -38,6 +38,7 @@ const screen = [];
 let speaker = true; /* the built-in speaker is in use */
 const writes = [];
 const leds = {};
+let headerState = '';
 const files = {};
 const DIR = '/data/UserData/schwung/modules/tools/movestar';
 const SETTINGS = DIR + '/state/ui-settings.json';
@@ -54,6 +55,7 @@ const resetDsp = () => Object.assign(dsp, {
     link: 0, ready: 0, rx: 0, failed: 0, ev: 0, node: '', msg: '', tx: 0, txs: 0, rel: 0,
     why: 0, parked: 0, codec: '', buf: 80, cfg: 0, dbs: 0, dbr: 0, sts: 0, str: 0, cfs: 0,
     cfr: 0, pws: 0, pwr: 0, ls: 0, wq: 0, wr: 0, mu: 0, prc: 0, sg: 0,
+    rcv: 0, rec: 0, rs: 0, rf: 0, lp: 0, lo: 0, ch: 0, rv: 0, rr: 0, rd: 0, rn: 0,
 });
 resetDsp();
 
@@ -65,6 +67,7 @@ const hostSet = (k, v) => {
     if (k === 'config' && autoAck) dsp.cfg = Number(String(v).split('|')[0]);
     if (k === 'mute' && autoAck) dsp.mu = Number(v);
     if (k === 'proc' && autoAck) dsp.prc = Number(String(v).split('|')[0]);
+    if (k === 'rec_config' && autoAck) dsp.rcv = Number(String(v).split('|')[0]);
     if (k === 'who' && autoAck && server.who) Object.assign(dsp, { wq: Number(v), wr: server.who });
     const job = JOBS[k];
     if (!job || !autoAck) return;
@@ -111,13 +114,13 @@ globalThis.__shared = {
     MoveRow1: 43, MoveCopy: 60, MoveLeft: 62, MoveRight: 63, MoveStep1: 16,
     LightGrey: 118, White: 120, Blue: 33, Purple: 22, AzureBlue: 16,
     MoveRow2: 42, MoveRow3: 41, MoveRow4: 40, MoveUndo: 56, MoveMute: 88, MoveSample: 118,
-    MoveUp: 55, MoveDown: 54, MoveKnob1: 71,
+    MoveUp: 55, MoveDown: 54, MoveKnob1: 71, MoveRec: 86, MoveCapture: 52, MoveLoop: 58,
     WhiteLedOff: 0, WhiteLedDim: 16, WhiteLedBright: 124,
     decodeDelta: (v) => (v === 0 ? 0 : v < 64 ? v : v - 128),
     setLED: (n, c) => { leds[n] = c; },
     setButtonLED: (n, c) => { leds['cc' + n] = c; },
     announce: (t) => spoken.push(t),
-    drawMenuHeader() {}, drawMenuFooter() {},
+    drawMenuHeader: (title, state) => { headerState = state; }, drawMenuFooter() {},
     drawMenuList: ({ items, getLabel, getValue }) => items.forEach((i) => {
         assert.equal(typeof getLabel(i), 'string');
         assert.equal(typeof getValue(i), 'string');
@@ -168,7 +171,7 @@ try {
 const tick = (ms = 150) => { now += ms; globalThis.tick(); };
 const midi = (a, b, c) => globalThis.onMidiMessageInternal([a, b, c]);
 const turn = (d) => midi(0xB0, 14, d > 0 ? 1 : 127);
-const goto = (i) => { for (let k = 0; k < 10; k++) turn(-1); for (let k = 0; k < i; k++) turn(1); };
+const goto = (i) => { for (let k = 0; k < 20; k++) turn(-1); for (let k = 0; k < i; k++) turn(1); };
 const click = () => midi(0xB0, 3, 127);
 const play = (down) => midi(0xB0, 85, down ? 127 : 0);
 const pad = (down, n = 68) => midi(down ? 0x90 : 0x80, n, down ? 100 : 0);
@@ -383,7 +386,7 @@ const shift = (down) => midi(0xB0, 49, down ? 127 : 0);
 const back = () => midi(0xB0, 51, 127);
 const enabledList = () => configParts(lastWrite('config'))[3];
 fresh({ favorites: '506316' });
-goto(8);
+goto(9);
 click();
 assert.match(last(), /^Codecs\..*S lin 16: On, priority 1 of 6/);
 click();
@@ -421,7 +424,7 @@ assert.equal(suspended, 0);
 assert.equal(last(), 'Codecs');
 
 /* the Sounds screen */
-goto(9);
+goto(10);
 click();
 assert.match(last(), /^Sounds\. Key sound: Blip/);
 click();
@@ -450,7 +453,7 @@ for (const bad of ['{', 'null', '{"node":"12","play":9,"pad":"1","duck":-1}',
 
 /* every menu item can be read out */
 fresh({ favorites: '506316' });
-for (let i = 0; i < 10; i++) {
+for (let i = 0; i < 12; i++) {
     turn(1);
     assert.ok(!/undefined|NaN/.test(last()), last());
 }
@@ -685,7 +688,7 @@ startAt({ callsign: 'n0call', favorites: '506316 | n2dyi portable\n55553 | 70cm 
 assert.equal(spoken[0], 'Movestar. node 5 0 6 3 1 6, N2DYI, N2DYI portable');
 goto(1); click();
 assert.equal(last(), 'Node: 5 5 5 5 3, Parrot+, 70cm 9A1AA/P');
-goto(10); click();
+goto(11); click();
 assert.match(last(), /Call sign: N0CALL$/);
 click();
 assert.match(last(), /Now: N0CALL$/);
@@ -763,7 +766,7 @@ assert.equal(leds[75], 0);
 
 /* account: call sign */
 startAt({ favorites: '2000' }, { password: false });
-goto(10); click(); tick();
+goto(11); click(); tick();
 assert.match(last(), /^Account\. Call sign: not set/);
 click();
 typePads('n0', true);
@@ -811,7 +814,7 @@ assert.equal(lastWrite('save_password'), undefined);
 
 /* with Schwung's debug log on, speaking a password records it: warn first */
 startAt({ callsign: 'N0CALL' }, { log: true });
-goto(10); click(); turnTo('Password'); wheelClick();
+goto(11); click(); turnTo('Password'); wheelClick();
 assert.match(last(), /^Warning\..*including each password character.*Done$/);
 wheelClick(); /* the first choice backs out */
 assert.equal(last(), 'Password: Saved');
@@ -861,7 +864,7 @@ assert.equal(files[CONFIG], '{"callsign":');
 
 /* the directory can be updated by hand */
 startAt({ callsign: 'N0CALL' });
-goto(10); click(); turnTo('Node directory');
+goto(11); click(); turnTo('Node directory');
 assert.equal(last(), 'Node directory: 6 nodes. Click to update');
 n = spoken.length;
 wheelClick(); tick();
@@ -1351,6 +1354,223 @@ turnTo('Engine load');
 assert.equal(last(), 'Engine load: 8.7 percent of one core');
 turn(1);
 assert.equal(last(), 'Longest engine pass: 2.4 milliseconds');
+
+/* ---- recording ------------------------------------------------------------ */
+
+const REC = 86, CAPTURE = 52, LOOP = 58;
+const sinceWrites = (n, key) => writes.slice(n).filter((w) => w[0] === key).map((w) => w[1]);
+const startRecording = (rec) => {
+    speaker = true;
+    startAt({ callsign: 'N0CALL' }, { settings: rec ? { rec } : {} });
+    tick(200);
+};
+const dspEvent = (result, seconds = 0, files = 0, more = {}) => {
+    Object.assign(dsp, { rv: dsp.rv + 1, rr: result, rd: seconds, rn: files }, more);
+    tick();
+};
+
+/* the DSP gets the settings at the start, in the order and ranges it reads */
+startRecording();
+assert.equal(lastWrite('rec_config').split('|')[1], '0,500,1,5,15,0,0');
+const recDsp = plugin.slice(plugin.indexOf('static void record_settings'),
+    plugin.indexOf('static void store_request'));
+assert.match(recDsp, /&rev, &mode, &pause, &outgoing, &buffer, &file,\s+&full, &log/);
+assert.match(recDsp, /within\(pause, 0, 2000,/);
+assert.match(recDsp, /within\(buffer, 0, 15,/);
+assert.match(recDsp, /within\(file, 1, 60,/);
+
+/* a lost write is sent again */
+autoAck = false;
+let mark = writes.length;
+dsp.rcv = 0;
+tick(200); tick(200);
+assert.ok(sinceWrites(mark, 'rec_config').length >= 2);
+autoAck = true;
+tick(200);
+mark = writes.length;
+tick(200); tick(200);
+assert.equal(sinceWrites(mark, 'rec_config').length, 0);
+
+/* the Record button, announced from what the DSP reports */
+assert.equal(leds.cc86, 119);
+mark = writes.length;
+cc(REC);
+cc(REC, 0);
+assert.deepEqual(sinceWrites(mark, 'record'), ['1']);
+n = spoken.length;
+dspEvent(1, 0, 0, { rec: 1 });
+assert.match(spokenSince(n), /^Recording$/);
+assert.equal(leds.cc86, 127);
+assert.match(headerState, /^REC/);
+dsp.rs = 65;
+tick();
+mark = writes.length;
+cc(REC);
+assert.deepEqual(sinceWrites(mark, 'record'), ['0']);
+n = spoken.length;
+dspEvent(2, 125, 3, { rec: 0 });
+assert.equal(spokenSince(n), 'Recording stopped, 2 minutes 5 seconds, 3 files');
+assert.equal(leds.cc86, 119);
+assert.equal(headerState, '');
+n = spoken.length;
+dspEvent(2, 3600, 1);
+assert.equal(spokenSince(n), 'Recording stopped, 1 hour');
+n = spoken.length;
+dspEvent(2, 0, 0);
+assert.equal(spokenSince(n), 'Recording stopped, nothing recorded');
+n = spoken.length;
+dspEvent(5);
+assert.match(spokenSince(n), /Storage is nearly full/);
+n = spoken.length;
+dspEvent(6);
+assert.match(spokenSince(n), /Recording failed/);
+/* a quick second press before the next report still stops */
+mark = writes.length;
+cc(REC); cc(REC);
+assert.deepEqual(sinceWrites(mark, 'record'), ['1', '0']);
+
+/* news waits while transmitting; in the background it goes to the speech engine */
+connectDsp();
+pad(true); dsp.tx = 3; tick();
+n = spoken.length;
+dspEvent(1, 0, 0, { rec: 1 });
+assert.ok(!/Recording/.test(spokenSince(n)));
+pad(false); dsp.tx = 0; tick(); tick();
+assert.match(spokenSince(n), /Recording/);
+assert.match(headerState, /^REC/);
+globalThis.overtakeParked = true;
+now += 5000;
+n = spoken.length;
+dspEvent(5, 20, 1, { rec: 0 });
+assert.match(spokenSince(n), /^direct:Storage is nearly full/);
+globalThis.overtakeParked = false;
+
+/* Capture saves recent audio */
+startRecording();
+now += 5000;
+mark = writes.length;
+cc(CAPTURE);
+assert.equal(last(), 'Nothing to save yet');
+assert.equal(sinceWrites(mark, 'capture').length, 0);
+dsp.ch = 300; tick();
+assert.equal(leds.cc52, 16);
+cc(SHIFT); cc(CAPTURE); cc(SHIFT, 0); /* Schwung's own */
+assert.equal(sinceWrites(mark, 'capture').length, 0);
+cc(CAPTURE); cc(CAPTURE, 0);
+assert.equal(sinceWrites(mark, 'capture').length, 1);
+n = spoken.length;
+dspEvent(3, 300, 1);
+assert.equal(spokenSince(n), 'Saved the last 5 minutes');
+n = spoken.length;
+dspEvent(4);
+assert.equal(spokenSince(n), 'Nothing to save yet');
+
+/* Loop replays */
+mark = writes.length;
+cc(LOOP);
+assert.equal(last(), 'Nothing to replay yet');
+assert.equal(sinceWrites(mark, 'replay').length, 0);
+assert.equal(leds.cc58, 0);
+dsp.lo = 12; tick();
+assert.equal(leds.cc58, 16);
+cc(LOOP); cc(LOOP, 0);
+assert.deepEqual(sinceWrites(mark, 'replay'), ['1']);
+assert.equal(last(), 'Replay');
+dsp.lp = 1; tick();
+assert.equal(leds.cc58, 124);
+assert.equal(headerState, 'PLAY');
+cc(LOOP);
+assert.deepEqual(sinceWrites(mark, 'replay'), ['1', '0']);
+assert.equal(last(), 'Replay stopped');
+dsp.lp = 0; tick();
+connectDsp();
+play(true); play(false);
+dsp.tx = 3; tick();
+mark = writes.length;
+n = spoken.length;
+cc(LOOP);
+assert.equal(sinceWrites(mark, 'replay').length, 0, 'never while transmitting');
+assert.equal(spoken.length, n);
+play(true); play(false); dsp.tx = 0; tick();
+
+/* the screen: settings, knobs, and the same actions */
+startRecording();
+goto(8);
+assert.equal(last(), 'Recording');
+click();
+assert.equal(last(), 'Recording. Record: off');
+turn(1);
+assert.equal(last(), 'Save recent: nothing yet');
+turn(1);
+assert.equal(last(), 'Replay last transmission: none yet');
+dsp.ch = 65; dsp.lo = 1; tick();
+turn(-1);
+assert.equal(last(), 'Save recent: 1 minute 5 seconds held');
+mark = writes.length;
+click();
+assert.equal(sinceWrites(mark, 'capture').length, 1);
+turnTo('Recording mode');
+assert.equal(last(), 'Recording mode: Continuous');
+wheelClick();
+assert.match(last(), /^Adjusting Recording mode/);
+turn(1);
+assert.equal(last(), 'Compressed time');
+turn(1); turn(1);
+assert.equal(last(), 'One file for each transmission');
+wheelClick();
+turnTo('Longest pause');
+assert.equal(last(), 'Longest pause in compressed time: 0.5 seconds');
+turnTo('Record my transmissions');
+wheelClick();
+assert.equal(last(), 'Record my transmissions: Off');
+turnTo('Recent audio kept');
+wheelClick(); turn(1); turn(1); turn(1); wheelClick();
+assert.equal(last(), 'Recent audio kept for saving: 15 minutes');
+turnTo('Longest file');
+assert.equal(last(), 'Longest file: 15 minutes');
+turnTo('Recording sample rate');
+assert.equal(last(), 'Recording sample rate: Match codec');
+wheelClick();
+assert.equal(last(), 'Recording sample rate: 44.1 kilohertz');
+turnTo('Time log');
+wheelClick();
+assert.equal(last(), 'Time log text file: On');
+tick(500);
+assert.equal(lastWrite('rec_config').split('|')[1], '2,500,0,15,15,1,1');
+assert.deepEqual(settingsNow().rec,
+    { mode: 2, pause: 500, mine: 0, buffer: 15, file: 15, full: 1, log: 1 });
+touch(0);
+assert.equal(last(), 'Recording mode: One file for each transmission');
+knob(0, -1);
+assert.equal(last(), 'Compressed time');
+knob(3, -1); knob(3, -1); knob(3, -1); knob(3, -1); knob(3, -1);
+assert.equal(last(), 'Off');
+cc(BACK);
+tick(500);
+dsp.ch = 0; tick();
+cc(CAPTURE);
+assert.match(last(), /turned off/);
+/* the record button works on the keyboard too */
+goto(11); click(); turnTo('Call sign'); wheelClick();
+mark = writes.length;
+cc(REC);
+assert.deepEqual(sinceWrites(mark, 'record'), ['1']);
+cc(BACK);
+
+/* saved settings come back; nonsense falls back to the defaults */
+startRecording({ mode: 1, pause: 2000, mine: 0, buffer: 2, file: 30, full: 1, log: 1 });
+assert.equal(lastWrite('rec_config').split('|')[1], '1,2000,0,2,30,1,1');
+startRecording({ mode: 9, pause: 7, mine: 'x', buffer: 3, file: null });
+assert.equal(lastWrite('rec_config').split('|')[1], '0,500,1,5,15,0,0');
+/* an event from before this screen started is not announced */
+startRecording();
+dsp.rec = 1; dsp.rs = 125; tick();
+assert.ok(!/stopped|Saved/.test(spokenSince(0).split('Movestar').pop()));
+cc(118); tick(); /* Sample: where am I */
+assert.match(spokenSince(0), /Not connected.*\. Recording/);
+online();
+cc(118); tick();
+assert.match(spokenSince(0), /recording, 2 minutes 5 seconds/);
 
 assert.ok(!spoken.some((t) => /undefined|NaN|null|\[object/.test(t)));
 console.log('ok');

@@ -66,7 +66,8 @@ int main(void) {
     host.audio_in_offset = MOVE_AUDIO_IN_OFFSET;
     host.log = host_log;
     api = move_plugin_init_v2(&host);
-    inst = api->create_instance("/tmp", NULL);
+    const char *dir = getenv("MV_TEST_MODULE_DIR");
+    inst = api->create_instance(dir ? dir : "/tmp", NULL);
     if (!inst) return 1;
 
     char line[1024];
@@ -84,7 +85,9 @@ int main(void) {
         else if (strcmp(cmd, "speaker") == 0) speaker = (unsigned)atoi(arg);
         else if (strcmp(cmd, "proc") == 0) api->set_param(inst, "proc", arg);
         else if (strcmp(cmd, "run") == 0) run(atoi(arg));
-        else if (strcmp(cmd, "dtmf") == 0 || strcmp(cmd, "who") == 0 || strcmp(cmd, "mute") == 0)
+        else if (strcmp(cmd, "dtmf") == 0 || strcmp(cmd, "who") == 0 || strcmp(cmd, "mute") == 0 ||
+                 strcmp(cmd, "rec_config") == 0 || strcmp(cmd, "record") == 0 ||
+                 strcmp(cmd, "capture") == 0 || strcmp(cmd, "replay") == 0)
             api->set_param(inst, cmd, arg);
         else if (strcmp(cmd, "get") == 0) { /* replies with that parameter instead */
             static char value[40000];

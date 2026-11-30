@@ -39,6 +39,10 @@ function updateLeds(force) {
     [MoveRow1, MoveRow2, MoveRow3, MoveRow4].forEach((button) =>
         setButtonLED(button, entry ? Black : AzureBlue, force));
     setButtonLED(MoveSample, entry ? Black : LightGrey, force);
+    setButtonLED(MoveRec, num('rec') ? Red : entry ? Black : DarkGrey, force);
+    setButtonLED(MoveCapture, !entry && num('ch') ? WhiteLedDim : WhiteLedOff, force);
+    setButtonLED(MoveLoop, num('lp') ? WhiteLedBright
+        : !entry && num('lo') ? WhiteLedDim : WhiteLedOff, force);
     setButtonLED(MoveMute, entry ? WhiteLedOff : muted ? WhiteLedBright : WhiteLedDim, force);
     setButtonLED(MoveUndo, !entry && !busy && recents.length ? WhiteLedDim : WhiteLedOff,
         force);
@@ -57,8 +61,10 @@ function draw() {
     const view = frame().view;
     selectedItem(); /* keeps the selection inside a list that shrank */
     clear_screen();
-    drawMenuHeader(view.title(), num('tx') !== TX_IDLE ? 'TX' : muted ? 'MUTE'
-        : num('rx') ? 'RX' : num('ready') && stack.length === 1 ? codecName(status.codec) : '');
+    const state = num('tx') !== TX_IDLE ? 'TX' : num('lp') ? 'PLAY' : muted ? 'MUTE'
+        : num('rx') ? 'RX'
+            : num('ready') && stack.length === 1 && !num('rec') ? codecName(status.codec) : '';
+    drawMenuHeader(view.title(), num('rec') ? ('REC ' + state).trim() : state);
     drawMenuList({
         items: items(),
         selectedIndex: frame().selected,
@@ -107,6 +113,8 @@ globalThis.init = function () {
     resetLinkState();
     saveDueAt = 0;
     lastProcAt = 0;
+    lastRecAt = 0;
+    seenRec = null;
     speakerWas = true;
     requestId = Date.now() % 1000000000; /* never what a new DSP reports */
     configText = '';
@@ -116,6 +124,7 @@ globalThis.init = function () {
     loadRecents();
     loadDirectory();
     procRevision = (Date.now() % 1000000000) + 1;
+    recRevision = (Date.now() % 1000000000) + 1;
     configRevision = (Date.now() % 1000000000) + 1;
     needsRedraw = true;
     refreshHostState();
@@ -194,6 +203,20 @@ globalThis.onMidiMessageInternal = function (data) {
     if (!data) return;
     const type = data[0] & 0xF0;
     if (type === 0xB0 && data[1] === MoveShift) shiftHeld = data[2] > 0;
+    /* recording works from every screen, the keyboard included */
+    if (type === 0xB0 && data[1] === MoveRec) {
+        if (data[2] > 0) toggleRecord();
+        return;
+    }
+    if (type === 0xB0 && data[1] === MoveCapture) {
+        /* Shift+Capture belongs to Schwung */
+        if (data[2] > 0 && !shiftHeld) saveRecent();
+        return;
+    }
+    if (type === 0xB0 && data[1] === MoveLoop) {
+        if (data[2] > 0) replayLast();
+        return;
+    }
     if (entry) {
         entryMidi(data);
         return;

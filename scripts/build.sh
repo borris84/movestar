@@ -44,7 +44,7 @@ printf '{ global: move_plugin_init_v2; local: *; };\n' > "$OBJ/exports.map"
   src/dsp/iax2.c src/dsp/md5.c src/dsp/ulaw.c src/dsp/jitter.c src/dsp/limiter.c \
   src/dsp/resample.c src/dsp/codec.c src/dsp/adpcm.c src/dsp/choice.c \
   src/dsp/appauth.c src/dsp/childproc.c src/dsp/json.c src/dsp/resolve.c src/dsp/store.c \
-  src/dsp/chain.c src/dsp/levels.c \
+  src/dsp/chain.c src/dsp/levels.c src/dsp/recorder.c \
   "$OBJ"/*.o "$OPUS/lib/libopus.a" "$RNNOISE/lib/librnnoise.a" \
   -Isrc/dsp -isystem third_party/g722 -isystem third_party/gsm/inc \
   -isystem "$OPUS/include/opus" -isystem "$RNNOISE/include" \

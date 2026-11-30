@@ -3,6 +3,8 @@
 #include "check.h"
 #include "plugin_api_v1.h"
 
+#include <dirent.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -52,6 +54,60 @@ static double now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* Recording through the plugin; what gets recorded is covered by test_recorder
+ * and tests/net. */
+static void recording(void) {
+    char dir[] = "/tmp/mvplugin.XXXXXX", path[600];
+    CHECK(mkdtemp(dir));
+    inst = api->create_instance(dir, NULL);
+    CHECK(inst);
+    CHECK(strcmp(field("rec"), "0") == 0 && strcmp(field("rcv"), "0") == 0);
+    CHECK(strcmp(field("lo"), "0") == 0 && strcmp(field("ch"), "0") == 0);
+    const char *bad[] = {"", "5", "5|", "5|0,500,1,5,15,0", "0|0,500,1,5,15,0,0"};
+    for (int i = 0; i < 5; i++) set("rec_config", bad[i]);
+    CHECK(strcmp(field("rcv"), "0") == 0);
+    set("rec_config", "6|0,500,1,1,15,1,0");
+    CHECK(strcmp(field("rcv"), "6") == 0);
+    usleep(40000);
+    set("rec_config", "7|99,99999,5,99,0,1,0"); /* out of range: defaults */
+    CHECK(strcmp(field("rcv"), "7") == 0);
+
+    set("capture", "1");
+    wait_for("rr", "4"); /* never connected: nothing to save */
+    set("replay", "1");
+    for (int i = 0; i < 100 && strcmp(field("lp"), "0") != 0; i++) {
+        usleep(5000);
+        api->render_block(inst, out, 128);
+    }
+    CHECK(strcmp(field("lp"), "0") == 0);
+
+    /* Record without a connection: it is on, and nothing is written */
+    set("record", "1");
+    wait_for("rec", "1");
+    CHECK(strcmp(field("rr"), "1") == 0);
+    for (int b = 0; b < 700; b++) {
+        api->render_block(inst, out, 128);
+        if (b % 20 == 0) usleep(1000);
+    }
+    usleep(50000); /* the recorder takes the blocks */
+    CHECK(strcmp(field("rs"), "0") == 0);
+    set("record", "0");
+    wait_for("rec", "0");
+    CHECK(strcmp(field("rr"), "2") == 0 && strcmp(field("rn"), "0") == 0);
+
+    /* quitting while it is on */
+    set("record", "1");
+    wait_for("rec", "1");
+    for (int b = 0; b < 100; b++) api->render_block(inst, out, 128);
+    api->destroy_instance(inst);
+
+    snprintf(path, sizeof(path), "%s/recordings", dir);
+    CHECK(rmdir(path) == 0); /* made, and left empty */
+    snprintf(path, sizeof(path), "%s/state", dir);
+    rmdir(path);
+    CHECK(rmdir(dir) == 0);
 }
 
 int main(void) {
@@ -216,6 +272,8 @@ int main(void) {
     CHECK(now() - t0 < 1.5);
 
     for (int i = 0; i < 20; i++) api->destroy_instance(api->create_instance("/x", NULL));
+
+    recording();
     puts("ok");
     return 0;
 }

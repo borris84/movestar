@@ -89,6 +89,12 @@ int mv_engine_set_proc(mv_engine_t *e, const mv_proc_cfg_t *cfg);
  * With listen, fills mono and returns frames, or 0 while none is ready; without,
  * discards what is waiting. */
 int mv_engine_sidetone(mv_engine_t *e, int16_t *mono, int frames, int listen);
+/* audio. The same audio again, for recording, to be taken every block. live:
+ * still transmitting. Returns how many of the frames it filled. */
+int mv_engine_sent(mv_engine_t *e, int16_t *mono, int frames, int live);
+/* audio. The node of the call in progress, from its answer to the hang-up, or 0;
+ * rate receives the codec's sample rate, or 0. */
+uint32_t mv_engine_node(const mv_engine_t *e, uint32_t *rate);
 /* audio. Send a DTMF digit (0-9, *, #, A-D) to the connected node. */
 void mv_engine_dtmf(mv_engine_t *e, char digit);
 /* audio. Ask every linked node whether its radio is keyed; id is nonzero. */

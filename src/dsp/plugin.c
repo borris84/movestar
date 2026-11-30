@@ -7,6 +7,7 @@
 #include "levels.h"
 #include "plugin_api_v1.h"
 #include "ptt.h"
+#include "recorder.h"
 #include "store.h"
 
 #include <math.h>
@@ -25,6 +26,7 @@ enum { END_BEEP = 0, END_CHIRP, END_OFF, END_STYLES };
 typedef struct {
     mv_engine_t *engine;
     mv_store_t *store;
+    mv_recorder_t *recorder;
 
     /* from set_param */
     atomic_int parked;
@@ -36,7 +38,7 @@ typedef struct {
     atomic_int volume_db, duck_db;
     atomic_int sidetone_on, duck_on_tx;
     _Atomic float sidetone_gain;
-    atomic_uint proc_rev;
+    atomic_uint proc_rev, rec_rev;
     atomic_int side_open;
 
     /* from render_block */
@@ -62,6 +64,17 @@ static void mv_log(const char *msg) {
     else fprintf(stderr, "%s\n", buf);
 }
 
+/* Recordings go where Move's sample browser finds them: beside the Schwung
+ * folder this module is in. Anywhere else (tests), beside the module. */
+static void recordings_dir(const char *module_dir, char *out, size_t cap) {
+    const char *at = strstr(module_dir, "/schwung/modules/");
+    if (at)
+        snprintf(out, cap, "%.*s/UserLibrary/Samples/Movestar", (int)(at - module_dir),
+                 module_dir);
+    else
+        snprintf(out, cap, "%s/recordings", module_dir);
+}
+
 static void *create_instance(const char *module_dir, const char *json_defaults) {
     (void)json_defaults;
     movestar_t *m = calloc(1, sizeof(*m));
@@ -77,8 +90,12 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     const char *dir = module_dir ? module_dir : ".";
     m->engine = mv_engine_create(dir, mv_log);
     m->store = m->engine ? mv_store_create(dir, NULL, mv_log) : NULL;
-    if (!m->store) {
+    char samples[512];
+    recordings_dir(dir, samples, sizeof(samples));
+    m->recorder = m->store ? mv_recorder_create(samples, dir, NULL, mv_log) : NULL;
+    if (!m->recorder) {
         mv_log("could not start the engine");
+        mv_store_destroy(m->store);
         mv_engine_destroy(m->engine);
         free(m);
         return NULL;
@@ -92,6 +109,7 @@ static void destroy_instance(void *instance) {
     if (!m) return;
     mv_engine_destroy(m->engine);
     mv_store_destroy(m->store);
+    mv_recorder_destroy(m->recorder); /* finishes any recording */
     mv_log("instance destroyed");
     free(m);
 }
@@ -142,6 +160,26 @@ static void process_settings(movestar_t *m, const char *val) {
     atomic_store(&m->proc_rev, (unsigned)rev);
 }
 
+/* "revision|mode,pause ms,outgoing,buffer minutes,longest file minutes,
+ * 44.1 kHz,time log". Acknowledged only once the recorder can take it. */
+static void record_settings(movestar_t *m, const char *val) {
+    unsigned rev;
+    mv_rec_cfg_t c;
+    mv_rec_defaults(&c);
+    int mode, pause, outgoing, buffer, file, full, log;
+    if (sscanf(val, "%u|%d,%d,%d,%d,%d,%d,%d", &rev, &mode, &pause, &outgoing, &buffer, &file,
+               &full, &log) != 8 || !rev)
+        return;
+    c.mode = within(mode, 0, MV_REC_MODES - 1, c.mode);
+    c.pause_ms = within(pause, 0, 2000, c.pause_ms);
+    c.outgoing = outgoing != 0;
+    c.capture_min = within(buffer, 0, 15, c.capture_min);
+    c.file_min = within(file, 1, 60, c.file_min);
+    c.full_rate = full != 0;
+    c.time_log = log != 0;
+    if (mv_recorder_configure(m->recorder, &c)) atomic_store(&m->rec_rev, rev);
+}
+
 /* "id|argument": a download or a file write for the UI. */
 static void store_request(movestar_t *m, mv_store_kind_t kind, const char *val) {
     char *end;
@@ -179,6 +217,15 @@ static void set_param(void *instance, const char *key, const char *val) {
         for (const char *p = val; *p && p < val + 32; p++) mv_engine_dtmf(m->engine, *p);
     } else if (strcmp(key, "who") == 0) {
         mv_engine_who(m->engine, (unsigned)strtoul(val, NULL, 10));
+    } else if (strcmp(key, "rec_config") == 0) {
+        record_settings(m, val);
+    } else if (strcmp(key, "record") == 0) {
+        mv_recorder_record(m->recorder, val[0] == '1');
+    } else if (strcmp(key, "capture") == 0) {
+        mv_recorder_capture(m->recorder);
+    } else if (strcmp(key, "replay") == 0) { /* "1" start, "0" stop */
+        if (val[0] != '1') mv_recorder_replay_stop(m->recorder);
+        else if (!mv_recorder_replaying(m->recorder)) mv_recorder_replay(m->recorder);
     } else if (strcmp(key, "dir_update") == 0) {
         store_request(m, MV_STORE_DIRECTORY, val);
     } else if (strcmp(key, "dir_stats") == 0) {
@@ -209,11 +256,14 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
         mv_store_result_t result[MV_STORE_KINDS];
         for (int k = 0; k < MV_STORE_KINDS; k++)
             mv_store_status(m->store, (mv_store_kind_t)k, &id[k], &result[k]);
+        mv_rec_status_t rec;
+        mv_recorder_status(m->recorder, &rec);
         n = snprintf(buf, (size_t)buf_len,
                      "link=%d;ready=%d;rx=%d;failed=%d;ev=%u;node=%s;msg=%s;codec=%s;buf=%d;"
                      "tx=%d;txs=%u;rel=%u;why=%u;parked=%d;cfg=%u;"
                      "dbs=%u;dbr=%d;sts=%u;str=%d;cfs=%u;cfr=%d;pws=%u;pwr=%d;"
-                     "ls=%u;wq=%u;wr=%d;mu=%d;prc=%u;sg=%d",
+                     "ls=%u;wq=%u;wr=%d;mu=%d;prc=%u;sg=%d;"
+                     "rcv=%u;rec=%d;rs=%d;rf=%d;lp=%d;lo=%d;ch=%d;rv=%u;rr=%d;rd=%d;rn=%d",
                      (int)s.link, s.ready, s.rx, s.failed, s.event, s.node, s.message,
                      codec ? codec->key : "", s.buffer_ms,
                      atomic_load(&m->tx_state),
@@ -225,7 +275,10 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
                      id[MV_STORE_CONFIG], (int)result[MV_STORE_CONFIG],
                      id[MV_STORE_PASSWORD], (int)result[MV_STORE_PASSWORD],
                      s.links_version, s.who_id, s.who_result, atomic_load(&m->muted),
-                     atomic_load(&m->proc_rev), atomic_load(&m->side_open));
+                     atomic_load(&m->proc_rev), atomic_load(&m->side_open),
+                     atomic_load(&m->rec_rev), rec.recording, rec.seconds, rec.files,
+                     rec.replaying, rec.replay_seconds, rec.held_seconds, rec.event,
+                     rec.result, rec.result_seconds, rec.result_files);
     } else if (strcmp(key, "links") == 0) { /* "version|T2000,R2001" */
         /* the list is written after its version, which is not yet known */
         const int room = 12;
@@ -301,10 +354,15 @@ static void render_block(void *instance, int16_t *out, int frames) {
     }
     m->releases_seen = m->ptt.release_seq;
 
+    /* A replay never plays while keyed (the speaker feeds the mic) or in the
+     * background, where it could not be stopped. */
+    if (m->ptt.state != MV_PTT_IDLE || parked) mv_recorder_replay_stop(m->recorder);
+    int replaying = mv_recorder_replaying(m->recorder);
+
     /* A sound when the far end's over has finished playing. Never while keyed:
      * the speaker feeds the mic. */
     int rx_active = mv_engine_rx_active(m->engine);
-    if (m->ptt.state != MV_PTT_IDLE) {
+    if (m->ptt.state != MV_PTT_IDLE || replaying) {
         mv_cue_stop(&m->end_cue);
     } else if (m->rx_was_active && !rx_active && mv_engine_ready(m->engine)) {
         int style = atomic_load(&m->end_style);
@@ -333,11 +391,32 @@ static void render_block(void *instance, int16_t *out, int frames) {
     float side_gain = atomic_load(&m->sidetone_gain);
     for (int i = 0; i < got; i++) tone[i] += (float)side[i] * side_gain;
 
+    /* The recorder takes both directions as they are, before any volume. */
+    mv_rec_block_t block;
+    memset(&block, 0, sizeof(block));
+    block.n = (uint16_t)frames;
+    memcpy(block.rx, rx, (size_t)frames * sizeof(int16_t));
+    int sent = mv_engine_sent(m->engine, block.tx, frames, m->ptt.state == MV_PTT_TX);
+    block.node = mv_engine_node(m->engine, &block.rate);
+    block.flags = (uint8_t)((block.node ? MV_REC_CONNECTED : 0) | (rx_active ? MV_REC_RX : 0) |
+                            (m->ptt.state == MV_PTT_TX || sent ? MV_REC_TX : 0));
+    mv_recorder_block(m->recorder, &block);
+
+    /* A replay is heard at the listening volume, in place of the live audio. */
+    if (replaying) {
+        int16_t again[MV_BLOCK_MAX];
+        int n = mv_recorder_replay_read(m->recorder, again, frames);
+        float level = powf(10.0f, (float)atomic_load(&m->volume_db) / 20.0f);
+        for (int i = 0; i < n; i++) tone[i] += (float)again[i] * level;
+    } else {
+        mv_recorder_replay_read(m->recorder, NULL, 0); /* discard leftovers */
+    }
+
     /* volume, mute and ducking apply to received audio, not to local sounds */
     float target = powf(10.0f, (float)atomic_load(&m->volume_db) / 20.0f);
     if (parked) target *= powf(10.0f, -(float)atomic_load(&m->duck_db) / 20.0f);
     if (atomic_load(&m->duck_on_tx) && speaker && m->ptt.state != MV_PTT_IDLE) target = 0.0f;
-    if (atomic_load(&m->muted)) target = 0.0f;
+    if (atomic_load(&m->muted) || replaying) target = 0.0f;
     float step = (target - m->rx_gain) / (float)frames;
     for (int i = 0; i < frames; i++) {
         m->rx_gain += step;

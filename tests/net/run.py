@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
 """End-to-end test of the plugin against a real AllStarLink node in Docker.
 
-    tests/net/run.py            (needs Docker; about two minutes)
+    tests/net/run.py                       every group, side by side
+    tests/net/run.py reconnect recording   only those
+    tests/net/run.py --list                what the groups cover
+    tests/net/run.py --jobs 1              one group at a time
 
-The login token is checked locally by the node, so no AllStarLink account or
+Needs Docker. Each group has a node, a network and an output folder
+(build/net/<group>) of its own, so any of them can run alone. The login token is checked locally by the node, so no AllStarLink account or
 network access is involved once the images are built."""
+import argparse
 import array
+import concurrent.futures
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT = os.path.join(ROOT, "build", "net")
-NODE, CLIENT, NET = "mv-test-node", "mv-test-client", "mv-test-net"
+BUILD = os.path.join(ROOT, "build", "net")
+# set by run_group for the group being run
+OUT = NODE = CLIENT = NET = None
 TOKEN = "0123456789abcdef" * 4
 CEILING = 32768 * 10 ** (-5 / 20)
 failures = []
@@ -33,7 +41,7 @@ for f in third_party/g722/*.c; do
 done
 SRC=""
 for n in plugin engine ptt cue iax2 md5 ulaw jitter limiter resample resolve choice codec adpcm \\
-    store appauth json childproc chain levels; do
+    store appauth json childproc chain levels recorder; do
   SRC="$SRC src/dsp/$n.c"
 done
 gcc -std=gnu11 -O2 -g -Wall -Wextra -Werror -Isrc/dsp -isystem third_party/g722 \\
@@ -65,14 +73,17 @@ class Client:
     revision = 0
     volume = 0
 
-    def __init__(self, ip, token=TOKEN, name=CLIENT, call="N0CALL"):
+    def __init__(self, ip, token=TOKEN, name=None, call="N0CALL", module="/tmp"):
+        name = name or CLIENT
         sh("docker", "rm", "-f", name, check=False)
         self.log = open(os.path.join(OUT, "client.log"), "a")
         self.p = subprocess.Popen(
             ["docker", "run", "-i", "--rm", "--name", name, "--network", NET,
              "-e", f"MV_TEST_NODE_HOST={ip}", "-e", "MV_TEST_NODE_PORT=4569",
              "-e", f"MV_TEST_TOKEN={token}", "-e", f"MV_TEST_CALL={call}",
-             "-v", f"{OUT}:/out", "movestar-builder", "/out/client"],
+             "-e", f"MV_TEST_MODULE_DIR={module}",
+             "-v", f"{OUT}:/out", "-v", f"{BUILD}/client:/client:ro",
+             "movestar-builder", "/client"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
 
     def cmd(self, line):
@@ -156,20 +167,34 @@ def loud_span(x, rate, threshold=1000):
     return x[loud[0]:loud[-1] + step] if loud else array.array("h")
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    open(os.path.join(OUT, "client.log"), "w").close()
-    print("building images and the test client")
+def build():
+    os.makedirs(BUILD, exist_ok=True)
+    print("building images and the test client", flush=True)
     sh("docker", "build", "-q", "-t", "movestar-builder", "-f",
        f"{ROOT}/scripts/Dockerfile", f"{ROOT}/scripts")
     sh("docker", "build", "-q", "-t", "asl3-movestar-test", f"{ROOT}/tests/net/node")
-    with open(os.path.join(OUT, "compile.sh"), "w") as f:
+    with open(os.path.join(BUILD, "compile.sh"), "w") as f:
         f.write(COMPILE)
     sh("docker", "run", "--rm", "-v", f"{ROOT}:/build", "-w", "/build",
        "-u", f"{os.getuid()}:{os.getgid()}", "movestar-builder", "bash", "build/net/compile.sh")
 
-    sh("docker", "rm", "-f", NODE, CLIENT, check=False)
+
+def remove_containers():
+    sh("docker", "rm", "-f", NODE, CLIENT, CLIENT + "-other", check=False)
     sh("docker", "network", "rm", NET, check=False)
+
+
+def run_group(name):
+    """One group against a fresh node; exits 1 if any check fails."""
+    global OUT, NODE, CLIENT, NET
+    OUT = os.path.join(BUILD, name)
+    NODE, CLIENT, NET = (f"mv-test-{part}-{name}" for part in ("node", "client", "net"))
+    shutil.rmtree(OUT, ignore_errors=True)
+    os.makedirs(OUT)
+    open(os.path.join(OUT, "client.log"), "w").close()
+    tone_file("t440.sln", 440, 8000)
+
+    remove_containers()
     sh("docker", "network", "create", "--internal", NET)
     sh("docker", "run", "-d", "--name", NODE, "--network", NET, "-v", f"{OUT}:/out",
        "asl3-movestar-test")
@@ -182,23 +207,61 @@ def main():
             sys.exit("node did not start:\n" + sh("docker", "logs", NODE, check=False)[-3000:])
         ip = sh("docker", "inspect", "-f",
                 "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", NODE).strip()
-        run_tests(ip)
-        sh("docker", "rm", "-f", CLIENT, check=False)
-        sh("docker", "restart", NODE)  # a clean node, with all its codecs
-        for _ in range(60):
-            if "RPT_ALINKS" in ast("rpt xnode 1999"):
-                break
-            time.sleep(1)
-        link_tests(ip)
-        processing_tests(ip)
-        codec_tests(ip)
+        GROUPS[name][0](ip)
     finally:
         with open(os.path.join(OUT, "node.log"), "w") as f:
             f.write(sh("docker", "logs", NODE, check=False))
-        sh("docker", "rm", "-f", NODE, CLIENT, check=False)
-        sh("docker", "network", "rm", NET, check=False)
-    print(f"\n{len(failures)} failure(s)" + (": " + ", ".join(failures) if failures else ""))
+        remove_containers()
     sys.exit(1 if failures else 0)
+
+
+def spawn(name):
+    """Run a group in a process of its own, keeping what it prints."""
+    started = time.time()
+    r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "--group", name],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    with open(os.path.join(BUILD, f"{name}.log"), "w") as f:
+        f.write(r.stdout)
+    return name, r.returncode, r.stdout, time.time() - started
+
+
+def main():
+    p = argparse.ArgumentParser(description="Node tests; with no groups named, all of them.")
+    p.add_argument("groups", nargs="*", metavar="group", help=", ".join(GROUPS))
+    p.add_argument("--list", action="store_true", help="say what each group covers")
+    p.add_argument("--jobs", type=int, default=0, help="groups at a time (default: all)")
+    p.add_argument("--group", help=argparse.SUPPRESS)  # how a group's process is started
+    args = p.parse_args()
+    if args.group:
+        run_group(args.group)
+    if args.list:
+        for name, (_, covers) in GROUPS.items():
+            print(f"{name:12} {covers}")
+        return
+    unknown = [g for g in args.groups if g not in GROUPS]
+    if unknown:
+        p.error(f"no such group: {', '.join(unknown)} (there are: {', '.join(GROUPS)})")
+    names = list(dict.fromkeys(args.groups)) or list(GROUPS)
+
+    started = time.time()
+    build()
+    ok, failed, times = 0, [], []
+    with concurrent.futures.ThreadPoolExecutor(args.jobs or len(names)) as pool:
+        for done in concurrent.futures.as_completed([pool.submit(spawn, n) for n in names]):
+            name, code, out, seconds = done.result()
+            print(f"\n==== {name} ({seconds:.0f} s)\n{out}", end="", flush=True)
+            lines = out.splitlines()
+            ok += sum(l.startswith("  ok ") for l in lines)
+            bad = [f"{name}: {l[7:]}" for l in lines if l.startswith("  FAIL ")]
+            if code and not bad:
+                bad = [f"{name}: did not finish"]
+            failed += bad
+            times.append((seconds, name))
+    print("\n" + ", ".join(f"{n} {s:.0f} s" for s, n in sorted(times, reverse=True)))
+    print(f"{ok} ok, {len(failed)} failure(s) in {time.time() - started:.0f} s")
+    for line in failed:
+        print("  " + line)
+    sys.exit(1 if failed else 0)
 
 
 # name, node's name for the format, sample rate of the node's recording
@@ -560,6 +623,274 @@ def processing_tests(ip):
     c.close()
 
 
+def wav(path, rate=8000):
+    """The samples of a recording, after checking its header."""
+    with open(path, "rb") as f:
+        head, data = f.read(44), f.read()
+    found = int.from_bytes(head[24:28], "little")
+    good = (head[:4] == b"RIFF" and head[8:16] == b"WAVEfmt " and found == rate and
+            head[22] == 1 and head[34] == 16 and
+            int.from_bytes(head[40:44], "little") == len(data))
+    check(f"{os.path.basename(path)}: a mono WAV at {rate} Hz with a true header", good,
+          f"{found} Hz, {len(data)} bytes")
+    a = array.array("h")
+    a.frombytes(data[: len(data) // 2 * 2])
+    return a
+
+
+def strongest(x, hz, rate=8000):
+    """The best half second of a tone: its level, and where it is."""
+    half = rate // 2
+    return max(((tone_level(x[i:i + half], hz, rate), i)
+                for i in range(0, len(x) - half + 1, half // 2)), default=(0.0, 0))
+
+
+def fresh_module():
+    """A module folder with a one-node directory; returns where recordings go."""
+    module = os.path.join(OUT, "module")
+    shutil.rmtree(module, ignore_errors=True)
+    os.makedirs(os.path.join(module, "state"))
+    os.makedirs(os.path.join(module, "recordings"))
+    with open(os.path.join(module, "state", "nodedb.txt"), "w") as f:
+        f.write("1999|N0NODE|Test node|Here\n")
+    return os.path.join(module, "recordings")
+
+
+def recording_tests(ip):
+    print("recording, replay and saving recent audio")
+    folder = fresh_module()
+    c = Client(ip, module="/out/module")
+    c.config("ulaw")
+    c.proc()
+    c.cmd("connect 1999")
+    s = c.until(lambda s: s.get("ready") == "1", 30)
+    check("connects", s.get("ready") == "1", s.get("msg"))
+    c.cmd("run 6000")
+    key = [3000]
+    ran = [0]
+
+    def run(ms):
+        ran[0] += ms
+        return c.cmd(f"run {ms}")
+
+    def settings(mode, log=0, full=0):
+        Client.revision += 1
+        s = c.cmd(f"rec_config {Client.revision}|{mode},500,1,1,15,{full},{log}")
+        return s.get("rcv") == str(Client.revision)
+
+    def heard_and_said():
+        """The node plays a tone, then we transmit one."""
+        ast("rpt playback 1999 /out/t440")
+        for _ in range(28):
+            run(250)
+        key[0] += 1
+        c.cmd("mic 700 32000")
+        c.cmd(f"key {key[0]}")
+        run(2500)
+        c.cmd("key 0")
+        c.cmd("mic 700 0")
+        for _ in range(16):
+            run(250)
+
+    def new_files(before):
+        return sorted(set(os.listdir(folder)) - before) if os.path.isdir(folder) else []
+
+    def listing():
+        return set(os.listdir(folder)) if os.path.isdir(folder) else set()
+
+    check("takes the recording settings", settings(0, log=1))
+    before = listing()
+    started = time.time()
+    c.cmd("record 1")
+    s = run(200)
+    check("recording", s.get("rec") == "1" and s.get("rr") == "1", s.get("rec"))
+    heard_and_said()
+    c.cmd("record 0")
+    s = run(200)
+    wall = time.time() - started
+    check("stopped, one file", s.get("rec") == "0" and s.get("rr") == "2" and s.get("rn") == "1",
+          f"{s.get('rec')} {s.get('rr')} {s.get('rn')}")
+    files = new_files(before)
+    names = [f for f in files if f.endswith(".wav")]
+    check("named for the time, node and call sign",
+          len(names) == 1 and names[0].endswith("Z_1999_N0NODE.wav"), str(files))
+    if names:
+        x = wav(os.path.join(folder, names[0]))
+        seconds = len(x) / 8000
+        check("continuous: as long as it ran", abs(seconds - wall) < 1.5,
+              f"{seconds:.1f} s of {wall:.1f} s")
+        rx, rx_at = strongest(x, 440)
+        tx, tx_at = strongest(x, 700)
+        check("the node is in it", rx > 2000, f"{rx:.0f}")
+        check("and what we transmitted, after it", tx > 8000 and tx_at > rx_at,
+              f"{tx:.0f} at {tx_at / 8000:.1f} s")
+        peak = db(max(abs(v) for v in x[tx_at:tx_at + 4000]) / 32768)
+        check("as limited for transmission", peak < -4.5, f"{peak:.2f} dBFS")
+        log = open(os.path.join(folder, names[0][:-4] + ".txt")).read()
+        check("the time log has both sides",
+              "received from 1999" in log and "transmitted to 1999" in log,
+              log.replace("\n", " / ").replace("\t", " "))
+
+    check("one file per transmission", settings(2))
+    before = listing()
+    c.cmd("record 1")
+    heard_and_said()
+    c.cmd("record 0")
+    s = run(200)
+    files = new_files(before)
+    check("separate files", len(files) >= 2 and s.get("rn") == str(len(files)),
+          f"{len(files)} files, DSP says {s.get('rn')}")
+    parts = [wav(os.path.join(folder, f)) for f in files]
+    got_rx = [i for i, p in enumerate(parts) if strongest(p, 440)[0] > 2000]
+    got_tx = [i for i, p in enumerate(parts) if strongest(p, 700)[0] > 8000]
+    check("the node's and ours apart", got_rx and got_tx and not set(got_rx) & set(got_tx),
+          f"node in {got_rx}, ours in {got_tx} of {[round(len(p) / 8000, 1) for p in parts]} s")
+
+    check("compressed time", settings(1))
+    before = listing()
+    started = time.time()
+    c.cmd("record 1")
+    heard_and_said()
+    for _ in range(24):
+        run(250)
+    heard_and_said()
+    c.cmd("record 0")
+    run(200)
+    wall = time.time() - started
+    files = new_files(before)
+    check("one file", len(files) == 1, str(files))
+    if files:
+        x = wav(os.path.join(folder, files[0]))
+        check("long gaps are cut", 8 < len(x) / 8000 < wall - 8,
+              f"{len(x) / 8000:.1f} s of {wall:.1f} s")
+        check("both sides are in it", strongest(x, 440)[0] > 2000 and strongest(x, 700)[0] > 8000)
+
+    before = listing()
+    s = c.cmd("capture 1")
+    s = run(300)
+    files = new_files(before)
+    check("saves recent audio", s.get("rr") == "3" and len(files) == 1 and
+          files[0].endswith("_1999_N0NODE_recent.wav"), f"{s.get('rr')} {files}")
+    if files:
+        x = wav(os.path.join(folder, files[0]))
+        check("the last minute", 55 < len(x) / 8000 <= 60.1 and s.get("rd") == "60",
+              f"{len(x) / 8000:.1f} s, DSP says {s.get('rd')}")
+        check("with both sides", strongest(x, 440)[0] > 2000 and strongest(x, 700)[0] > 8000)
+
+    print("replay")
+    c.cmd("run 4000")
+    ast("rpt playback 1999 /out/t440")
+    for _ in range(40):
+        s = c.cmd("run 250")
+    check("a transmission to replay", int(s.get("lo", "0")) >= 2, s.get("lo"))
+    c.cmd("mute 1")
+    c.cmd("rec /out/speaker.raw")
+    s = c.cmd("replay 1")
+    s = c.cmd("run 200")
+    check("replaying", s.get("lp") == "1", s.get("lp"))
+    s = c.until(lambda s: s.get("lp") == "0", 20)
+    c.cmd("rec off")
+    check("ends by itself", s.get("lp") == "0", s.get("lp"))
+    x = samples(os.path.join(OUT, "speaker.raw"))
+    onset = next((i for i, v in enumerate(x) if abs(v) > 1000), 0)
+    level, _ = strongest(x, 440, 44100)  # what the speaker got
+    check("heard again, even when muted, after a pause for the announcement",
+          level > 2000 and 0.9 < onset / 44100 < 2.0, f"{level:.0f}, from {onset / 44100:.2f} s")
+    c.cmd("mute 0")
+    c.cmd("replay 1")
+    c.cmd("run 1500")
+    key[0] += 1
+    c.cmd(f"key {key[0]}")
+    s = c.cmd("run 400")
+    check("keying stops a replay", s.get("lp") == "0", s.get("lp"))
+    c.cmd("key 0")
+    c.cmd("run 600")
+    c.cmd("replay 1")
+    c.cmd("run 500")
+    c.cmd("parked 1")
+    s = c.cmd("run 400")
+    check("so does leaving for the background", s.get("lp") == "0", s.get("lp"))
+
+    check("or at 44.1 kHz", settings(0, full=1))
+    before = listing()
+    c.cmd("record 1")
+    ast("rpt playback 1999 /out/t440")
+    c.cmd("run 6000")
+    check("records in the background", c.cmd("run 100").get("rec") == "1")
+    c.close()  # quitting while recording
+    files = new_files(before)
+    check("quitting finishes the file", len(files) >= 1, str(files))
+    if files:
+        x = wav(os.path.join(folder, files[0]), 44100)
+        check("with the audio in it", strongest(x, 440, 44100)[0] > 2000,
+              f"{len(x) / 44100:.1f} s")
+
+
+def wideband_recording(ip):
+    """A 16 kHz codec gives 16 kHz files, with both directions in them."""
+    folder = fresh_module()
+    before = set()
+    c = Client(ip, module="/out/module")
+    c.config("slin16")
+    c.proc()
+    c.cmd("connect 1999")
+    s = c.until(lambda s: s.get("ready") == "1", 30)
+    check("connects in SLIN16", s.get("ready") == "1", s.get("msg"))
+    c.cmd("run 5000")
+    c.cmd("record 1")
+    c.cmd("mic 6000 20000")
+    c.cmd("key 4000")
+    c.cmd("run 2500")
+    c.cmd("key 0")
+    c.cmd("run 500")
+    c.cmd("record 0")
+    c.cmd("run 300")
+    c.close()
+    files = sorted(set(os.listdir(folder)) - before)
+    check("one file", len(files) == 1, str(files))
+    if files:
+        x = wav(os.path.join(folder, files[0]), 16000)
+        level, _ = strongest(x, 6000, 16000)
+        check("with what 8 kHz could not hold", level > 5000, f"6000 Hz at {level:.0f}")
+
+
+def reconnect_recording(ip):
+    """A recording left on has a file for each connection, ending with it."""
+    folder = fresh_module()
+    before = set()
+    c = Client(ip, module="/out/module")
+    c.config("ulaw")
+    c.proc()
+    c.cmd("record 1")
+    c.cmd("run 1000")
+    check("nothing is written before connecting", set(os.listdir(folder)) == before)
+    sizes = {}
+    for turn in ("first", "second"):
+        c.cmd("connect 1999")
+        s = c.until(lambda s: s.get("ready") == "1", 30)
+        check(f"{turn} connection", s.get("ready") == "1", s.get("msg"))
+        c.cmd("run 3000")
+        c.cmd("disconnect")
+        c.cmd("run 500")
+        new = sorted(set(os.listdir(folder)) - before - set(sizes))
+        check("the disconnect finishes its file", len(new) == 1, str(new))
+        for name in new:
+            sizes[name] = os.path.getsize(os.path.join(folder, name))
+            # from the answer, which is some seconds before we may transmit
+            seconds = len(wav(os.path.join(folder, name))) / 8000
+            check(f"{name}: the node in the name, as long as the call",
+                  "_1999_N0NODE" in name and 3.4 < seconds < 5.8, f"{seconds:.1f} s")
+        s = c.cmd("run 2000")
+        check("still recording", s.get("rec") == "1")
+    s = c.cmd("record 0")
+    s = c.cmd("run 300")
+    c.close()
+    files = set(os.listdir(folder)) - before
+    check("two files, with nothing added since", files == set(sizes) and s.get("rn") == "2" and
+          all(os.path.getsize(os.path.join(folder, n)) == v for n, v in sizes.items()),
+          f"{sorted(files)}, DSP says {s.get('rn')}")
+
+
 def codec_tests(ip):
     tone_file("t440.sln", 440, 8000)
     key = 100
@@ -822,6 +1153,17 @@ def run_tests(ip):
     finally:
         sh("docker", "unpause", NODE)
     c.close()
+
+
+GROUPS = {
+    "call": (run_tests, "login, connect, transmit, receive, keying limits, disconnect"),
+    "links": (link_tests, "linked nodes, talker query, DTMF, statistics, mute"),
+    "processing": (processing_tests, "both processing chains, sidetone, ducking, load"),
+    "recording": (recording_tests, "recording modes, time log, save recent, replay"),
+    "wideband": (wideband_recording, "a 16 kHz recording"),
+    "reconnect": (reconnect_recording, "a recording across two connections"),
+    "codecs": (codec_tests, "each codec, priority and fallback"),
+}
 
 
 if __name__ == "__main__":

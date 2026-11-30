@@ -14,7 +14,7 @@
 
 import { MoveBack, MoveMainButton, MoveMainKnob, MovePlay, MoveDelete, MoveShift, MovePad1,
     MoveRow1, MoveRow2, MoveRow3, MoveRow4, MoveCopy, MoveLeft, MoveRight, MoveStep1,
-    MoveUndo, MoveMute, MoveSample, MoveUp, MoveDown, MoveKnob1,
+    MoveUndo, MoveMute, MoveSample, MoveUp, MoveDown, MoveKnob1, MoveRec, MoveCapture, MoveLoop,
     Black, DarkGrey, LightGrey, White, Red, Green, Blue, Purple, AzureBlue,
     WhiteLedOff, WhiteLedDim, WhiteLedBright }
     from '/data/UserData/schwung/shared/constants.mjs';
@@ -307,6 +307,7 @@ function loadSettings() {
         play: whole(stored.play, 2, 0),
         pad: whole(stored.pad, 2, 0),
         audio: loadAudio(stored),
+        rec: loadRecording(stored),
         codecs: order,
         off: off,
         keySound: whole(stored.keySound, 2, 0),
@@ -386,6 +387,8 @@ function pollStatus() {
     if (num('cfg') !== configRevision) send('config', configString());
     else autoUpdateDirectory();
     syncAudio();
+    syncRecording();
+    pollRecording();
     checkRequests();
     pollLink();
     if (!seen) {

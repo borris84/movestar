@@ -131,13 +131,15 @@ const STATS_VIEW = {
 function summary() {
     if (num('link') === LINK_IDLE) {
         const node = recents.length ? recents[0].node : settings.node;
-        return 'Not connected' + (node ? '. Undo reconnects to ' + speakNode(node) : '');
+        return 'Not connected' + (node ? '. Undo reconnects to ' + speakNode(node) : '') +
+            (num('rec') ? '. Recording' : '');
     }
     if (!num('ready')) return 'Connecting to ' + speakNode(status.node);
     return ['Connected to ' + speakNode(status.node) + ', ' + codecName(status.codec, true),
         plural(links.length, 'other node'),
         num('rx') ? 'receiving' : '',
-        muted ? 'muted' : ''].filter((x) => x).join('. ');
+        muted ? 'muted' : '',
+        num('rec') ? 'recording, ' + spokenTime(num('rs')) : ''].filter((x) => x).join('. ');
 }
 
 function transmitText() {

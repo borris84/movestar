@@ -133,11 +133,12 @@ struct mv_engine {
     uint64_t audio_up, audio_down, total_up, total_down, tx_total_frames;
     uint8_t datagram[MV_IAX_MAX_DATAGRAM];
 
-    /* optional processing and sidetone */
-    mv_ring_t proc, side;
+    /* optional processing, sidetone and the transmitted audio for recording */
+    mv_ring_t proc, side, sent;
     mv_proc_cfg_t proc_store[PROC_QUEUE];
-    int16_t side_store[SIDE_SAMPLES];
-    int side_playing; /* audio callback only */
+    int16_t side_store[SIDE_SAMPLES], sent_store[SIDE_SAMPLES];
+    int side_playing, sent_playing; /* audio callback only */
+    _Atomic uint64_t connected; /* codec rate << 32 | node, 0 while not */
     /* engine thread only */
     mv_chain_t *tx_chain, *rx_chain;
     mv_resampler_t *side_from8, *side_from16, *side_out;
@@ -403,6 +404,7 @@ static void close_call(mv_engine_t *e) {
     if (e->sock >= 0) close(e->sock);
     e->sock = -1;
     atomic_store(&e->ready, 0);
+    atomic_store(&e->connected, 0);
     e->status.ready = 0;
     e->status.codec = -1;
     e->in_over = 0;
@@ -626,7 +628,8 @@ static void take_result(mv_engine_t *e) {
     for (size_t i = 0; i < sizeof(info.token); i++) wipe[i] = 0;
 }
 
-/* Sidetone: exactly what goes to the encoder, brought up to the Move's rate. */
+/* For sidetone and recording: exactly what goes to the encoder, brought up to
+ * the Move's rate. */
 static void monitor(mv_engine_t *e, const float *x, size_t n) {
     int rate = mv_codec_info((mv_codec_id_t)e->codec)->rate;
     float work[MV_BLOCK_MAX * 12 + 2], out[MV_BLOCK_MAX * 12 + 2];
@@ -644,7 +647,8 @@ static void monitor(mv_engine_t *e, const float *x, size_t n) {
             float v = out[i] > 32767.0f ? 32767.0f : out[i] < -32768.0f ? -32768.0f : out[i];
             pcm[i] = (int16_t)lrintf(v);
         }
-        mv_ring_write(&e->side, pcm, (uint32_t)m);
+        if (e->sidetone) mv_ring_write(&e->side, pcm, (uint32_t)m);
+        mv_ring_write(&e->sent, pcm, (uint32_t)m);
     }
 }
 
@@ -673,7 +677,7 @@ static void send_audio(mv_engine_t *e, float *x, size_t n, uint64_t now) {
         e->over_frames++;
         e->tx_fill = 0;
     }
-    if (e->sidetone) monitor(e, x, n);
+    monitor(e, x, n);
 }
 
 static mv_resampler_t *decimator(mv_engine_t *e) {
@@ -930,6 +934,12 @@ static void *engine_main(void *arg) {
         }
 
         int ready = mv_iax_ready(&e->iax, now);
+        /* for the recorder, a connection starts at the answer, as its audio does */
+        uint64_t to = 0;
+        if (e->iax.state == MV_IAX_UP)
+            to = (uint64_t)mv_codec_info((mv_codec_id_t)e->codec)->rate << 32 |
+                 (uint32_t)strtoul(e->status.node, NULL, 10);
+        atomic_store(&e->connected, to);
         if (ready != e->status.ready) {
             e->status.ready = ready;
             e->status_dirty = 1;
@@ -989,6 +999,7 @@ mv_engine_t *mv_engine_create(const char *module_dir, void (*log)(const char *ms
     mv_ring_init(&e->dtmf, e->dtmf_store, sizeof(char), DTMF_QUEUE);
     mv_ring_init(&e->proc, e->proc_store, sizeof(mv_proc_cfg_t), PROC_QUEUE);
     mv_ring_init(&e->side, e->side_store, sizeof(int16_t), SIDE_SAMPLES);
+    mv_ring_init(&e->sent, e->sent_store, sizeof(int16_t), SIDE_SAMPLES);
     mv_board_init(&e->links, e->links_text, sizeof(e->links_text));
     mv_board_init(&e->who, e->who_text, sizeof(e->who_text));
     e->stats_buf[0].rtt_ms = e->stats_buf[1].rtt_ms = -1;
@@ -1103,8 +1114,18 @@ int mv_engine_set_proc(mv_engine_t *e, const mv_proc_cfg_t *cfg) {
     return (int)mv_ring_write(&e->proc, cfg, 1);
 }
 
+/* Whole blocks from a ring the engine fills in bursts, once a little has
+ * gathered. Returns 0 while there is not enough. */
+static int steady(mv_ring_t *ring, int *playing, int16_t *mono, int frames) {
+    if (mv_ring_count(ring) < (uint32_t)(*playing ? frames : SIDE_PREBUFFER)) {
+        *playing = 0; /* ran dry: gather a little again */
+        return 0;
+    }
+    *playing = 1;
+    return (int)mv_ring_read(ring, mono, (uint32_t)frames);
+}
+
 int mv_engine_sidetone(mv_engine_t *e, int16_t *mono, int frames, int listen) {
-    uint32_t waiting = mv_ring_count(&e->side);
     if (!listen) {
         int16_t drop[MV_BLOCK_MAX];
         while (mv_ring_read(&e->side, drop, MV_BLOCK_MAX)) {
@@ -1112,12 +1133,19 @@ int mv_engine_sidetone(mv_engine_t *e, int16_t *mono, int frames, int listen) {
         e->side_playing = 0;
         return 0;
     }
-    if (waiting < (uint32_t)(e->side_playing ? frames : SIDE_PREBUFFER)) {
-        e->side_playing = 0; /* ran dry: gather a little again */
-        return 0;
-    }
-    e->side_playing = 1;
-    return (int)mv_ring_read(&e->side, mono, (uint32_t)frames);
+    return steady(&e->side, &e->side_playing, mono, frames);
+}
+
+int mv_engine_sent(mv_engine_t *e, int16_t *mono, int frames, int live) {
+    if (live) return steady(&e->sent, &e->sent_playing, mono, frames);
+    e->sent_playing = 0; /* the end of an over: take whatever is left */
+    return (int)mv_ring_read(&e->sent, mono, (uint32_t)frames);
+}
+
+uint32_t mv_engine_node(const mv_engine_t *e, uint32_t *rate) {
+    uint64_t v = atomic_load(&((mv_engine_t *)e)->connected);
+    *rate = (uint32_t)(v >> 32);
+    return (uint32_t)v;
 }
 
 void mv_engine_dtmf(mv_engine_t *e, char digit) {
