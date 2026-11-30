@@ -52,6 +52,7 @@ run test_appauth $DSP/appauth.c $DSP/json.c $DSP/childproc.c
 run test_resolve $DSP/resolve.c
 run test_codec   $DSP/md5.c $DSP/ulaw.c
 run test_codecs  "${CODEC[@]}" $DSP/limiter.c $DSP/resample.c
+run test_board
 run test_choice  $DSP/choice.c "${CODEC[@]}"
 run test_store   $DSP/store.c $DSP/appauth.c $DSP/json.c $DSP/childproc.c $DSP/resolve.c
 run test_audio   $DSP/resample.c $DSP/limiter.c

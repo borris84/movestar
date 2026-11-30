@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "engine.h"
+#include "board.h"
 
 #include "choice.h"
 #include "dialer.h"
@@ -55,6 +56,9 @@
 #define RX_SILENCE_MS 1000
 #define HANGUP_WAIT_MS 400
 #define LOG_LINES 64
+#define DTMF_QUEUE 32
+#define STATS_MS 250
+#define IP_UDP_HEADERS 28
 
 typedef struct {
     int16_t s[MV_BLOCK_MAX];
@@ -102,6 +106,27 @@ struct mv_engine {
 
     mv_ring_t logs;
     log_line_t log_store[LOG_LINES];
+
+    /* link list, talker queries, DTMF and statistics */
+    mv_ring_t dtmf;
+    char dtmf_store[DTMF_QUEUE];
+    atomic_uint who_wanted;
+    mv_board_t links, who;
+    char links_text[MV_LINKS_MAX], who_text[MV_WHO_TEXT_MAX];
+    mv_stats_t stats_buf[2];
+    atomic_uint stats_active;
+    /* engine thread only */
+    char callsign[16];
+    unsigned dtmf_seq, who_id;
+    uint64_t who_until, who_last, stats_at, ready_since;
+    struct {
+        char node[16];
+        int keyed;
+        unsigned long seconds;
+    } answer[MV_WHO_MAX];
+    int answers;
+    uint64_t audio_up, audio_down, total_up, total_down, tx_total_frames;
+    uint8_t datagram[MV_IAX_MAX_DATAGRAM];
 
     /* engine thread only */
     mv_iax_t iax;
@@ -299,6 +324,7 @@ static void on_voice(void *ctx, uint32_t ts, const uint8_t *data, size_t len) {
     mv_jitter_put(&e->jitter, ts, data, len, ms, now);
     e->last_voice_ms = now;
     e->rx_frames++;
+    e->audio_down += len;
     if (!e->status.rx) e->status.rx = 1, e->status_dirty = 1;
 }
 
@@ -311,9 +337,42 @@ static void on_remote_key(void *ctx, int keyed) {
     if (!keyed) end_remote_over(ctx);
 }
 
+/* "K <asker> <node> <keyed> <seconds since keyed>", in answer to our query. */
+static void on_keyed_answer(mv_engine_t *e, const char *text) {
+    char asker[16], node[16];
+    int keyed;
+    unsigned long seconds;
+    if (!e->who_until ||
+        sscanf(text, "K %15s %15s %d %lu", asker, node, &keyed, &seconds) != 4 ||
+        strcasecmp(asker, e->callsign) != 0 || strspn(node, "0123456789") != strlen(node))
+        return;
+    int at = -1;
+    for (int i = 0; i < e->answers && at < 0; i++)
+        if (strcmp(e->answer[i].node, node) == 0) at = i;
+    if (at < 0 && e->answers < MV_WHO_MAX) at = e->answers++;
+    if (at < 0) {
+        /* full: keep those heard most recently */
+        int worst = 0;
+        for (int i = 1; i < e->answers; i++)
+            if (!e->answer[i].keyed && (e->answer[worst].keyed ||
+                                        e->answer[i].seconds > e->answer[worst].seconds))
+                worst = i;
+        if (e->answer[worst].keyed || (!keyed && seconds >= e->answer[worst].seconds)) return;
+        at = worst;
+    }
+    snprintf(e->answer[at].node, sizeof(e->answer[at].node), "%s", node);
+    e->answer[at].keyed = keyed != 0;
+    e->answer[at].seconds = seconds > 9999999 ? 9999999 : seconds;
+}
+
 static void on_text(void *ctx, const char *text) {
     mv_engine_t *e = ctx;
-    if (strcmp(text, "!!DISCONNECT!!") == 0) elog(e, "node announced a disconnect");
+    if (text[0] == 'L' && (text[1] == ' ' || text[1] == '\0'))
+        mv_board_write(&e->links, text[1] ? text + 2 : "");
+    else if (text[0] == 'K' && text[1] == ' ')
+        on_keyed_answer(e, text);
+    else if (strcmp(text, "!!DISCONNECT!!") == 0)
+        elog(e, "node announced a disconnect");
 }
 
 static void close_call(mv_engine_t *e) {
@@ -325,6 +384,34 @@ static void close_call(mv_engine_t *e) {
     e->in_over = 0;
     e->tx_fill = 0;
     end_remote_over(e);
+    mv_board_write(&e->links, "");
+}
+
+static void publish_stats(mv_engine_t *e, uint64_t now) {
+    unsigned next = atomic_load(&e->stats_active) ^ 1u;
+    mv_stats_t *s = &e->stats_buf[next];
+    const mv_iax_t *c = &e->iax;
+    s->audio_up = e->audio_up;
+    s->audio_down = e->audio_down;
+    s->wire_up = c->tx_bytes + (uint64_t)c->tx_packets * IP_UDP_HEADERS;
+    s->wire_down = c->rx_bytes + (uint64_t)c->rx_packets * IP_UDP_HEADERS;
+    /* a call that has ended is already in the totals */
+    int live = c->state != MV_IAX_IDLE;
+    s->total_up = e->total_up + (live ? s->wire_up : 0);
+    s->total_down = e->total_down + (live ? s->wire_down : 0);
+    s->packets_up = c->tx_packets;
+    s->packets_down = c->rx_packets;
+    s->resent = c->retransmits;
+    s->frames_down = e->rx_frames;
+    s->late = e->jitter.late;
+    s->lost = e->jitter.concealed;
+    s->skipped = e->jitter.skipped;
+    s->rtt_ms = c->rtt_ms;
+    if (e->ready_since) s->seconds = (int)((now - e->ready_since) / 1000);
+    else s->seconds = e->stats_buf[next ^ 1u].seconds; /* the last connection's */
+    s->tx_seconds = (int)(e->tx_total_frames / 50);
+    atomic_store(&e->stats_active, next);
+    e->stats_at = now;
 }
 
 static void request_dial(mv_engine_t *e, const char *node, int refused_last);
@@ -336,6 +423,8 @@ static void call_ended(mv_engine_t *e) {
              mv_codec_info((mv_codec_id_t)e->codec)->label);
         int last = e->codec;
         e->refused |= 1u << last;
+        e->total_up += e->iax.tx_bytes + (uint64_t)e->iax.tx_packets * IP_UDP_HEADERS;
+        e->total_down += e->iax.rx_bytes + (uint64_t)e->iax.rx_packets * IP_UDP_HEADERS;
         close_call(e);
         e->iax.state = MV_IAX_IDLE;
         set_link(e, MV_LINK_PREPARING, "");
@@ -350,7 +439,12 @@ static void call_ended(mv_engine_t *e) {
     e->status.failed = e->iax.failed;
     close_call(e);
     set_link(e, MV_LINK_IDLE, e->iax.reason);
+    e->total_up += e->iax.tx_bytes + (uint64_t)e->iax.tx_packets * IP_UDP_HEADERS;
+    e->total_down += e->iax.rx_bytes + (uint64_t)e->iax.rx_packets * IP_UDP_HEADERS;
+    uint64_t now = now_ms();
     e->iax.state = MV_IAX_IDLE;
+    publish_stats(e, now); /* the call's last figures stay readable */
+    e->ready_since = 0;
 }
 
 static int call_active(const mv_engine_t *e) {
@@ -444,6 +538,12 @@ static void place_call(mv_engine_t *e, mv_dial_info_t *info, uint16_t source_cal
     mv_resampler_reset(e->rx_out);
     e->playing = 0;
     e->tx_frames = e->rx_frames = 0;
+    e->audio_up = e->audio_down = e->tx_total_frames = 0;
+    e->ready_since = 0;
+    e->who_until = e->who_last = 0;
+    e->answers = 0;
+    mv_board_write(&e->who, "");
+    snprintf(e->callsign, sizeof(e->callsign), "%s", info->callsign);
     double limit = 32768.0 * pow(10.0, (LIMIT_DBFS - ci->headroom_db) / 20.0);
     e->ceiling = codec == MV_CODEC_ULAW ? mv_ulaw_level_at_or_below(limit) : (float)floor(limit);
     mv_limiter_init(&e->limiter, e->ceiling, ci->rate);
@@ -498,7 +598,11 @@ static void send_audio(mv_engine_t *e, float *x, size_t n, uint64_t now) {
         uint8_t payload[MV_CODEC_MAX_PAYLOAD];
         size_t len = mv_codec_encode(e->codecs_ready[e->codec], e->tx_pending, payload,
                                      sizeof(payload));
-        if (len) mv_iax_voice(&e->iax, payload, len, now);
+        if (len) {
+            mv_iax_voice(&e->iax, payload, len, now);
+            e->audio_up += len;
+        }
+        e->tx_total_frames++;
         e->tx_frames++;
         e->over_frames++;
         e->tx_fill = 0;
@@ -645,6 +749,57 @@ static void play(mv_engine_t *e, uint64_t now) {
     }
 }
 
+static void finish_who(mv_engine_t *e, unsigned id, mv_who_t result) {
+    e->status.who_id = id;
+    e->status.who_result = (int)result;
+    e->status_dirty = 1;
+}
+
+/* DTMF digits and talker queries from the user. */
+static void requests(mv_engine_t *e, uint64_t now) {
+    char digit;
+    while (mv_ring_read(&e->dtmf, &digit, 1)) {
+        if (!mv_iax_ready(&e->iax, now)) continue;
+        char text[64];
+        snprintf(text, sizeof(text), "D %s %s %u %c", e->status.node, e->callsign,
+                 ++e->dtmf_seq, digit);
+        if (mv_iax_text(&e->iax, text, now)) elog(e, "DTMF digit sent");
+    }
+    unsigned id = atomic_load(&e->who_wanted);
+    if (id != e->who_id) {
+        e->who_id = id; /* a query still waiting now answers to this id */
+        if (!mv_iax_ready(&e->iax, now)) {
+            e->who_until = 0;
+            finish_who(e, id, MV_WHO_NOT_CONNECTED);
+        } else if (e->who_last && now - e->who_last < MV_WHO_SPACING_MS) {
+            if (!e->who_until) finish_who(e, id, MV_WHO_TOO_SOON);
+        } else {
+            char text[64];
+            snprintf(text, sizeof(text), "K? * %s 0 0", e->callsign);
+            e->answers = 0;
+            if (mv_iax_text(&e->iax, text, now)) {
+                e->who_last = now;
+                e->who_until = now + MV_WHO_WAIT_MS;
+                elog(e, "asked linked nodes who is transmitting");
+            } else {
+                finish_who(e, id, MV_WHO_TOO_SOON);
+            }
+        }
+    }
+    if (e->who_until && (now >= e->who_until || !mv_iax_ready(&e->iax, now))) {
+        char text[MV_WHO_TEXT_MAX];
+        size_t at = 0;
+        text[0] = '\0';
+        for (int i = 0; i < e->answers && at + 32 < sizeof(text); i++)
+            at += (size_t)snprintf(text + at, sizeof(text) - at, "%s%s,%d,%lu", i ? ";" : "",
+                                   e->answer[i].node, e->answer[i].keyed,
+                                   e->answer[i].seconds);
+        mv_board_write(&e->who, text);
+        e->who_until = 0;
+        finish_who(e, e->who_id, MV_WHO_DONE);
+    }
+}
+
 static void *engine_main(void *arg) {
     mv_engine_t *e = arg;
     thread_setup("movestar-eng", 1);
@@ -671,11 +826,11 @@ static void *engine_main(void *arg) {
 
         uint64_t now = now_ms();
         if (call_active(e)) {
-            uint8_t buf[2048];
             ssize_t n;
             /* bounded, so a flood cannot starve the audio */
-            for (int k = 0; k < 64 && (n = recv(e->sock, buf, sizeof(buf), 0)) > 0; k++)
-                mv_iax_input(&e->iax, buf, (size_t)n, now);
+            for (int k = 0; k < 64 && (n = recv(e->sock, e->datagram, sizeof(e->datagram), 0)) > 0;
+                 k++)
+                mv_iax_input(&e->iax, e->datagram, (size_t)n, now);
             mv_iax_tick(&e->iax, now);
         }
         if (e->iax.state == MV_IAX_ENDED) {
@@ -690,6 +845,7 @@ static void *engine_main(void *arg) {
             e->status.ready = ready;
             e->status_dirty = 1;
             if (ready) {
+                e->ready_since = now;
                 elog(e, "connected to %s using %s", e->status.node,
                      mv_codec_info((mv_codec_id_t)e->codec)->label);
                 if (pthread_mutex_trylock(&e->job_lock) == 0) {
@@ -700,6 +856,13 @@ static void *engine_main(void *arg) {
             }
         }
         transmit(e, now);
+        requests(e, now);
+        if (ready && now - e->stats_at >= STATS_MS) publish_stats(e, now);
+        unsigned version = mv_board_version(&e->links);
+        if (version != e->status.links_version) {
+            e->status.links_version = version;
+            e->status_dirty = 1;
+        }
         if (e->status.rx && now - e->last_voice_ms > RX_SILENCE_MS) end_remote_over(e);
         play(e, now);
         atomic_store(&e->rx_active, e->playing || e->status.rx);
@@ -730,6 +893,10 @@ mv_engine_t *mv_engine_create(const char *module_dir, void (*log)(const char *ms
     mv_ring_init(&e->mic, e->mic_store, sizeof(mic_block_t), MIC_BLOCKS);
     mv_ring_init(&e->speaker, e->speaker_store, sizeof(int16_t), SPEAKER_SAMPLES);
     mv_ring_init(&e->logs, e->log_store, sizeof(log_line_t), LOG_LINES);
+    mv_ring_init(&e->dtmf, e->dtmf_store, sizeof(char), DTMF_QUEUE);
+    mv_board_init(&e->links, e->links_text, sizeof(e->links_text));
+    mv_board_init(&e->who, e->who_text, sizeof(e->who_text));
+    e->stats_buf[0].rtt_ms = e->stats_buf[1].rtt_ms = -1;
     mv_iax_callbacks_t cb = {e, on_send, on_voice, on_remote_key, on_text};
     mv_iax_init(&e->iax, &cb);
     mv_jitter_init(&e->jitter);
@@ -824,6 +991,27 @@ void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames) {
 void mv_engine_mic_end(mv_engine_t *e, int why) {
     mic_block_t b = {{0}, 0, 1, (uint16_t)why};
     mv_ring_write(&e->mic, &b, 1);
+}
+
+void mv_engine_dtmf(mv_engine_t *e, char digit) {
+    if (digit && strchr("0123456789*#ABCD", digit)) mv_ring_write(&e->dtmf, &digit, 1);
+}
+
+void mv_engine_who(mv_engine_t *e, unsigned id) {
+    if (id) atomic_store(&e->who_wanted, id);
+}
+
+int mv_engine_links(mv_engine_t *e, char *out, size_t cap, unsigned *version) {
+    return mv_board_read(&e->links, out, cap, version);
+}
+
+int mv_engine_who_answers(mv_engine_t *e, char *out, size_t cap) {
+    unsigned version;
+    return mv_board_read(&e->who, out, cap, &version);
+}
+
+void mv_engine_stats(mv_engine_t *e, mv_stats_t *out) {
+    *out = e->stats_buf[atomic_load(&e->stats_active)];
 }
 
 void mv_engine_speaker(mv_engine_t *e, int16_t *mono, int frames) {

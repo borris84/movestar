@@ -233,6 +233,7 @@ static void send_new(mv_iax_t *c, uint64_t now) {
 void mv_iax_init(mv_iax_t *c, const mv_iax_callbacks_t *cb) {
     memset(c, 0, sizeof(*c));
     c->cb = *cb;
+    c->rtt_ms = -1;
 }
 
 static int fits(char *out, size_t cap, const char *in) {
@@ -323,6 +324,7 @@ static void on_iax(mv_iax_t *c, int sub, uint32_t ts, const uint8_t *ies, size_t
         if (c->state == MV_IAX_CALLING) {
             c->state = MV_IAX_ACCEPTED;
             c->next_ping_ms = now + MV_IAX_PING_MS;
+            c->ping_sent_ms = 0;
             uint64_t chosen = c->format;
             if ((v = ie_find(ies, len, IE_FORMAT2, &n)) && n == 9)
                 chosen = ((uint64_t)be32(v + 1) << 32) | be32(v + 5);
@@ -361,6 +363,13 @@ static void on_iax(mv_iax_t *c, int sub, uint32_t ts, const uint8_t *ies, size_t
     case IAX_LAGRQ:
         send_full(c, ts, FT_IAX, IAX_LAGRP, NULL, 0, now);
         return;
+    case IAX_PONG:
+        send_bare(c, ts, IAX_ACK);
+        if (c->ping_sent_ms && ts == c->ping_ts) {
+            c->rtt_ms = (int)(now - c->ping_sent_ms);
+            c->ping_sent_ms = 0;
+        }
+        return;
     default:
         send_bare(c, ts, IAX_ACK);
         return;
@@ -373,6 +382,7 @@ static void on_control(mv_iax_t *c, int sub, uint64_t now) {
         if (c->state == MV_IAX_ACCEPTED) {
             c->state = MV_IAX_UP;
             c->answered_ms = now;
+            c->next_ping_ms = now + MV_IAX_FIRST_PING_MS;
         }
         break;
     case CTL_KEY:
@@ -454,10 +464,9 @@ static void on_full(mv_iax_t *c, const uint8_t *p, size_t len, uint64_t now) {
         if (c->rx_format_ok && blen && c->state >= MV_IAX_ACCEPTED)
             c->cb.voice(c->cb.ctx, ts, body, blen);
     } else if (type == FT_TEXT) {
-        char text[512];
-        copy_text(text, sizeof(text), body, blen);
-        if (text[0] == 'L' && (text[1] == ' ' || text[1] == '\0')) c->confirmed = 1;
-        c->cb.text(c->cb.ctx, text);
+        copy_text(c->text, sizeof(c->text), body, blen);
+        if (c->text[0] == 'L' && (c->text[1] == ' ' || c->text[1] == '\0')) c->confirmed = 1;
+        c->cb.text(c->cb.ctx, c->text);
     }
 }
 
@@ -519,7 +528,9 @@ void mv_iax_tick(mv_iax_t *c, uint64_t now) {
         }
         if (now >= c->next_ping_ms) {
             c->next_ping_ms = now + MV_IAX_PING_MS;
-            send_iax(c, IAX_PING, NULL, now);
+            c->ping_ts = elapsed(c, now);
+            c->ping_sent_ms = now;
+            send_full(c, c->ping_ts, FT_IAX, IAX_PING, NULL, 0, now);
         }
     }
 }
@@ -568,6 +579,16 @@ void mv_iax_unkey(mv_iax_t *c, uint64_t now) {
     send_full(c, ts, FT_CONTROL, CTL_UNKEY, NULL, 0, now);
     /* comfort noise tells the node's jitter buffer to stop filling the gap */
     send_full(c, next_media_ts(c, now), FT_CNG, 0, NULL, 0, now);
+}
+
+int mv_iax_text(mv_iax_t *c, const char *text, uint64_t now) {
+    size_t n = strlen(text);
+    if (!mv_iax_ready(c, now) || !n || n > MV_IAX_MAX_SEND_TEXT) return 0;
+    /* leave room in the window: filling it ends the call */
+    int unused = 0;
+    for (int i = 0; i < MV_IAX_WINDOW; i++) unused += !c->window[i].used;
+    if (unused <= MV_IAX_WINDOW / 4) return 0;
+    return send_full(c, next_media_ts(c, now), FT_TEXT, 0, text, n + 1, now);
 }
 
 void mv_iax_hangup(mv_iax_t *c, uint64_t now) {

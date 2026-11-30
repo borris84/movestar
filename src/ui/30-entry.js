@@ -45,7 +45,8 @@ function entryOpen(options) {
     entry.typed = -1; /* the one character a password shows */
     entryLeds();
     needsRedraw = true;
-    say(entry.intro + (entry.buffer && !entry.secret ? ' Now: ' + spellOut(entry.buffer) : ''));
+    /* what is there already is read as words; only typing is letter by letter */
+    say(entry.intro + (entry.buffer && !entry.secret ? ' Now: ' + speakCalls(entry.buffer) : ''));
 }
 
 function entryClose() {
@@ -60,10 +61,6 @@ function charName(c) {
     if (SYMBOL_NAMES[c]) return SYMBOL_NAMES[c];
     if (entry && entry.exactCase && c >= 'A' && c <= 'Z') return 'capital ' + c;
     return c;
-}
-
-function spellOut(text) {
-    return String(text).split('').map(charName).join(' ');
 }
 
 function cased(c) {

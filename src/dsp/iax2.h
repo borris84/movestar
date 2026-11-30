@@ -14,6 +14,10 @@
 #define MV_IAX_MAX_PAYLOAD 1280
 #define MV_IAX_MAX_FRAME (MV_IAX_MAX_PAYLOAD + 12)
 #define MV_IAX_WINDOW 64
+/* A big hub's link list runs to many kilobytes in one frame. */
+#define MV_IAX_MAX_TEXT 32768
+#define MV_IAX_MAX_DATAGRAM (MV_IAX_MAX_TEXT + 12)
+#define MV_IAX_MAX_SEND_TEXT 255
 
 /* Answering does not mean the link works: a node that rejects the login also
  * answers, then hangs up about a second later. A working link soon sends its
@@ -23,6 +27,7 @@
 #define MV_IAX_SETUP_TIMEOUT_MS 30000
 #define MV_IAX_DEAD_MS 40000
 #define MV_IAX_PING_MS 20000
+#define MV_IAX_FIRST_PING_MS 2000 /* after answering: an early round trip time */
 
 typedef enum {
     MV_IAX_IDLE = 0,
@@ -92,6 +97,10 @@ typedef struct {
     uint32_t rx_ts;
 
     unsigned long tx_packets, rx_packets, tx_bytes, rx_bytes, retransmits;
+    uint32_t ping_ts;
+    uint64_t ping_sent_ms; /* 0: no ping waiting for its answer */
+    int rtt_ms;            /* -1 until measured */
+    char text[MV_IAX_MAX_TEXT]; /* the text frame being delivered */
 } mv_iax_t;
 
 void mv_iax_init(mv_iax_t *c, const mv_iax_callbacks_t *cb);
@@ -108,6 +117,10 @@ int mv_iax_ready(const mv_iax_t *c, uint64_t now_ms);
 void mv_iax_key(mv_iax_t *c, uint64_t now_ms);
 void mv_iax_voice(mv_iax_t *c, const uint8_t *data, size_t len, uint64_t now_ms);
 void mv_iax_unkey(mv_iax_t *c, uint64_t now_ms);
+
+/* Send a text frame to the node. Returns 0 if the link is not ready, the text is
+ * too long, or too much is still unacknowledged. */
+int mv_iax_text(mv_iax_t *c, const char *text, uint64_t now_ms);
 
 void mv_iax_hangup(mv_iax_t *c, uint64_t now_ms);
 

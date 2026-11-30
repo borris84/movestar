@@ -2,7 +2,8 @@
 # Adapt the stock configuration for testing:
 #  - the [allstar-public] dialplan stays as shipped, except that the call to the
 #    AllStarLink token service is replaced by a comparison with a fixed token;
-#  - nothing registers with or reports to the real network.
+#  - nothing registers with or reports to the real network;
+#  - a second hub, 1998, can be linked to 1999.
 set -eu
 cd /etc/asterisk
 GOOD=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
@@ -29,6 +30,15 @@ minexcessbuffer = 10
 jittershrinkrate = 1
 autokill = yes
 delayreject = yes
+
+; for the link between the two local nodes
+[radio]
+type = user
+context = radio-secure
+auth = md5
+disallow = all
+allow = ulaw
+requirecalltoken = no
 
 ; as shipped by AllStarLink
 [allstar-public]
@@ -57,3 +67,9 @@ sed -i 's/^\(statpost_url\)/;\1/' rpt.conf
 # no radio hardware: node 1999 becomes a hub
 sed -i 's#^\([[:space:]]*rxchannel[[:space:]]*=[[:space:]]*\)SimpleUSB/1999#\1Local/pseudo#' rpt.conf
 ! grep -v '^[[:space:]]*;' rpt.conf | grep -q 'rxchannel[[:space:]]*=[[:space:]]*SimpleUSB'
+
+# a second hub, found through rpt.conf rather than DNS
+sed -i 's/^node_lookup_method = dns/node_lookup_method = file/' rpt.conf
+sed -i 's#^1999 = radio@127.0.0.1/1999,NONE#&\n1998 = radio@127.0.0.1/1998,NONE#' rpt.conf
+printf '\n[1998](node-main)\nrxchannel = Local/pseudo\n' >> rpt.conf
+grep -q '^1998 = radio@' rpt.conf

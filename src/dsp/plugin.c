@@ -31,6 +31,7 @@ typedef struct {
     atomic_uint key_id, host_state_age;
     atomic_int key_style, key_db, end_style, end_db;
     atomic_uint config_rev;
+    atomic_int muted;
 
     /* from render_block */
     atomic_int tx_state;
@@ -141,6 +142,12 @@ static void set_param(void *instance, const char *key, const char *val) {
         mv_engine_disconnect(m->engine);
     } else if (strcmp(key, "config") == 0) {
         configure(m, val);
+    } else if (strcmp(key, "mute") == 0) {
+        atomic_store(&m->muted, val[0] == '1');
+    } else if (strcmp(key, "dtmf") == 0) {
+        for (const char *p = val; *p && p < val + 32; p++) mv_engine_dtmf(m->engine, *p);
+    } else if (strcmp(key, "who") == 0) {
+        mv_engine_who(m->engine, (unsigned)strtoul(val, NULL, 10));
     } else if (strcmp(key, "dir_update") == 0) {
         store_request(m, MV_STORE_DIRECTORY, val);
     } else if (strcmp(key, "dir_stats") == 0) {
@@ -174,7 +181,8 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
         n = snprintf(buf, (size_t)buf_len,
                      "link=%d;ready=%d;rx=%d;failed=%d;ev=%u;node=%s;msg=%s;codec=%s;buf=%d;"
                      "tx=%d;txs=%u;rel=%u;why=%u;parked=%d;cfg=%u;"
-                     "dbs=%u;dbr=%d;sts=%u;str=%d;cfs=%u;cfr=%d;pws=%u;pwr=%d",
+                     "dbs=%u;dbr=%d;sts=%u;str=%d;cfs=%u;cfr=%d;pws=%u;pwr=%d;"
+                     "ls=%u;wq=%u;wr=%d;mu=%d",
                      (int)s.link, s.ready, s.rx, s.failed, s.event, s.node, s.message,
                      codec ? codec->key : "", s.buffer_ms,
                      atomic_load(&m->tx_state),
@@ -184,7 +192,33 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
                      id[MV_STORE_DIRECTORY], (int)result[MV_STORE_DIRECTORY],
                      id[MV_STORE_STATS], (int)result[MV_STORE_STATS],
                      id[MV_STORE_CONFIG], (int)result[MV_STORE_CONFIG],
-                     id[MV_STORE_PASSWORD], (int)result[MV_STORE_PASSWORD]);
+                     id[MV_STORE_PASSWORD], (int)result[MV_STORE_PASSWORD],
+                     s.links_version, s.who_id, s.who_result, atomic_load(&m->muted));
+    } else if (strcmp(key, "links") == 0) { /* "version|T2000,R2001" */
+        /* the list is written after its version, which is not yet known */
+        const int room = 12;
+        unsigned version = 0;
+        if (buf_len <= room) return -1;
+        int len = mv_engine_links(m->engine, buf + room, (size_t)(buf_len - room), &version);
+        if (len < 0) return -1;
+        char head[16];
+        int h = snprintf(head, sizeof(head), "%u|", version);
+        memmove(buf + h, buf + room, (size_t)len + 1);
+        memcpy(buf, head, (size_t)h);
+        n = h + len;
+    } else if (strcmp(key, "who") == 0) { /* "node,keyed,seconds;..." */
+        n = mv_engine_who_answers(m->engine, buf, (size_t)buf_len);
+    } else if (strcmp(key, "stats") == 0) {
+        mv_stats_t s;
+        mv_engine_stats(m->engine, &s);
+        n = snprintf(buf, (size_t)buf_len,
+                     "au=%llu;ad=%llu;wu=%llu;wd=%llu;tu=%llu;td=%llu;pu=%lu;pd=%lu;rs=%lu;"
+                     "fd=%lu;late=%u;lost=%u;skip=%u;rtt=%d;secs=%d;txs=%d",
+                     (unsigned long long)s.audio_up, (unsigned long long)s.audio_down,
+                     (unsigned long long)s.wire_up, (unsigned long long)s.wire_down,
+                     (unsigned long long)s.total_up, (unsigned long long)s.total_down,
+                     s.packets_up, s.packets_down, s.resent, s.frames_down, s.late, s.lost,
+                     s.skipped, s.rtt_ms, s.seconds, s.tx_seconds);
     }
     return (n >= 0 && n < buf_len) ? n : -1;
 }
@@ -255,7 +289,9 @@ static void render_block(void *instance, int16_t *out, int frames) {
 
     int16_t rx[MV_BLOCK_MAX];
     mv_engine_speaker(m->engine, rx, frames);
-    float target = (parked && atomic_load(&m->duck)) ? DUCK_12DB : 1.0f;
+    /* mute and background duck apply to received audio, not to local sounds */
+    float target = atomic_load(&m->muted) ? 0.0f
+                   : (parked && atomic_load(&m->duck)) ? DUCK_12DB : 1.0f;
     float step = (target - m->rx_gain) / (float)frames;
     for (int i = 0; i < frames; i++) {
         m->rx_gain += step;

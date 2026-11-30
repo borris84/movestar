@@ -73,6 +73,24 @@ int main(void) {
     CHECK(api->get_param(inst, "nope", small, sizeof(small)) == -1);
     CHECK(strcmp(field("link"), "0") == 0);
 
+    /* the link screens, with no call: empty lists, plain figures, and a talker
+     * query that says it is not connected */
+    static char big[40000];
+    CHECK(api->get_param(inst, "links", big, sizeof(big)) == 2 && strcmp(big, "0|") == 0);
+    CHECK(api->get_param(inst, "links", small, sizeof(small)) == -1);
+    CHECK(api->get_param(inst, "who", big, sizeof(big)) == 0);
+    CHECK(api->get_param(inst, "stats", big, sizeof(big)) > 0);
+    CHECK(strstr(big, "au=0;") && strstr(big, "rtt=-1;"));
+    set("who", "12");
+    wait_for("wq", "12");
+    CHECK(strcmp(field("wr"), "3") == 0);
+    set("dtmf", "*3x1999#");
+    CHECK(strcmp(field("mu"), "0") == 0);
+    set("mute", "1");
+    CHECK(strcmp(field("mu"), "1") == 0);
+    set("mute", "0");
+    CHECK(strcmp(field("mu"), "0") == 0);
+
     /* downloads and writes report back by id; here the module folder cannot
      * be written to and there is no curl */
     CHECK(strcmp(field("dbs"), "0") == 0);

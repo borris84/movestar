@@ -255,7 +255,7 @@ const STATS_TEXT = {
 };
 
 let autoChecked = false;
-let later = null; /* {node, text}: news for a card, after what is being said */
+let later = null; /* {text, when()}: news to add once speech has finished */
 let nodeStats = {}; /* node -> {state, at} */
 
 function loadDirectory() {
@@ -324,14 +324,17 @@ function checkNode(node, again) {
     request('stats', node, (result) => {
         nodeStats[node] = { state: statsFrom(node, result), at: Date.now() };
         needsRedraw = true;
-        later = { node: node, text: 'App logins ' + STATS_TEXT[statsState(node)][1] };
+        later = {
+            text: 'App logins ' + STATS_TEXT[statsState(node)][1],
+            when: () => cardNode() === node
+        };
     });
     pending.stats.node = node;
 }
 
-/* Said only if the user is still on that node's card. */
+/* Said only if the user is still where it matters. */
 function sayLater() {
     if (!later || Date.now() < speechUntil || onAir()) return;
-    if (cardNode() === later.node && !entry) speakNow(later.text);
+    if (later.when() && !entry) speakNow(later.text);
     later = null;
 }

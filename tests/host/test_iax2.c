@@ -13,7 +13,7 @@ static pkt_t sent[4096];
 static int n_sent, rd;
 static uint32_t voice_ts[256];
 static int n_voice, keys, unkeys;
-static char last_text[64];
+static char last_text[MV_IAX_MAX_TEXT];
 static int fuzzing;
 static volatile unsigned fuzz_sum;
 
@@ -91,7 +91,7 @@ static void check_ie(const pkt_t *p, int type, const char *want) {
 
 /* a full frame from the node; oseq < 0 means "next in sequence" */
 static void node_full(int type, int sub, uint32_t ts, const void *data, size_t len, int oseq) {
-    uint8_t f[MV_IAX_MAX_FRAME];
+    static uint8_t f[MV_IAX_MAX_DATAGRAM];
     CHECK(len <= sizeof(f) - 12);
     int numbered = !(type == 6 && (sub == 4 || sub == 10 || sub == 18 || sub == 40));
     uint8_t o = oseq >= 0 ? (uint8_t)oseq : s_oseq;
@@ -296,6 +296,70 @@ int main(void) {
     now += 2000;
     mv_iax_tick(&c, now);
     CHECK(c.state == MV_IAX_ENDED && !c.failed);
+
+    /* ---- text to the node ---- */
+    start();
+    CHECK(!mv_iax_text(&c, "D 506316 N0CALL 1 *", now)); /* not ready */
+    accept_and_answer();
+    node_link_list();
+    CHECK(!mv_iax_text(&c, "D 506316 N0CALL 1 *", now));
+    now += 700;
+    CHECK(mv_iax_text(&c, "D 506316 N0CALL 1 *", now));
+    p = expect(7, 0);
+    CHECK(p->n == 12 + 20 && memcmp(p->b + 12, "D 506316 N0CALL 1 *", 20) == 0);
+    node_ack();
+    CHECK(!mv_iax_text(&c, "", now));
+    char long_text[MV_IAX_MAX_SEND_TEXT + 2];
+    memset(long_text, 'x', sizeof(long_text) - 1);
+    long_text[sizeof(long_text) - 1] = '\0';
+    CHECK(!mv_iax_text(&c, long_text, now));
+    long_text[MV_IAX_MAX_SEND_TEXT] = '\0';
+    CHECK(mv_iax_text(&c, long_text, now));
+    expect(7, 0);
+    node_ack();
+    /* a flood without acknowledgements is refused, and the call survives */
+    int taken = 0;
+    for (int i = 0; i < 200; i++) taken += mv_iax_text(&c, "K? * N0CALL 0 0", now);
+    CHECK(taken > 20 && taken < MV_IAX_WINDOW && c.state == MV_IAX_UP);
+
+    /* ---- a hub's link list arrives whole ---- */
+    start();
+    accept_and_answer();
+    static char hub[24000];
+    strcpy(hub, "L ");
+    while (strlen(hub) < 23000) {
+        char entry[16];
+        snprintf(entry, sizeof(entry), "T%u,", 2000 + (unsigned)strlen(hub) / 6);
+        strcat(hub, entry);
+    }
+    strcat(hub, "R999999");
+    node_full(7, 0, 12, hub, strlen(hub) + 1, -1);
+    CHECK(strcmp(last_text, hub) == 0 && c.confirmed);
+
+    /* ---- round trip time, from our pings ---- */
+    start();
+    accept_and_answer();
+    node_link_list();
+    CHECK(c.rtt_ms == -1);
+    now += MV_IAX_FIRST_PING_MS - 1;
+    mv_iax_tick(&c, now);
+    CHECK(rd == n_sent);
+    now += 1;
+    mv_iax_tick(&c, now);
+    p = expect(6, 2);
+    uint32_t ping_ts = ts_of(p);
+    now += 85;
+    node_full(6, 3, ping_ts + 1, NULL, 0, -1); /* not an answer to ours */
+    CHECK(c.rtt_ms == -1);
+    node_full(6, 3, ping_ts, NULL, 0, -1);
+    CHECK(c.rtt_ms == 85);
+    now += MV_IAX_PING_MS;
+    rd = n_sent;
+    mv_iax_tick(&c, now);
+    p = expect(6, 2);
+    now += 40;
+    node_full(6, 3, ts_of(p), NULL, 0, -1);
+    CHECK(c.rtt_ms == 40);
 
     /* ---- the ways a call fails ---- */
     start();

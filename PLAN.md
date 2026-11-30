@@ -5,7 +5,8 @@ keeps running in the background.
 
 Status 2026-11-29: Phases 0, 1 and 2 are complete, except that Opus has not been
 tried against a node; see `docs/PHASE2-RESULTS.md`. Phase 3 passed live testing
-(`docs/PHASE3-RESULTS.md`). Everything still marked
+(`docs/PHASE3-RESULTS.md`). Phase 4 passed live testing
+(`docs/PHASE4-RESULTS.md`). Everything still marked
 **[VERIFY]** needs a hardware or live-network test before code depends on it.
 
 ---
@@ -133,6 +134,9 @@ built-in speaker is feeding the mic:
 - The key-up tone is kept short (default ~80 ms), since its length is
   added to the key-up delay. A tone set to Off means no delay beyond the
   guard.
+- **Who is talking** beyond the connected node comes from app_rpt's `K?` query,
+  which floods every linked node: sent only on request, at most every 10 s. It
+  reports nodes' radio receivers, not app users.
 - **Remote talker state:** voice arriving means keyed. RADIO_UNKEY means
   unkeyed, with a 1 s silence timeout as fallback (the `KeyTracker` approach).
   Switch to control-driven tracking if a RADIO_KEY ever arrives.
@@ -429,8 +433,9 @@ There are two independent recording features:
 - **Node numbers:** `speakNode("506317") → "5 0 6 3 1 7"`. The screen shows
   `506317`. One helper used everywhere, with a unit test.
 - **Callsigns** are always paired with node numbers: "Node 5 0 6 3 1 7,
-  W 1 A W". Setting: spell as letters (default) or NATO phonetics ("Whiskey
-  One Alfa Whiskey").
+  W1AW". A call sign goes to the speech engine as one capitalised word, which it
+  pronounces best (tested on the Move; spelling the letters apart sounded odd).
+  NATO phonetics could be an optional setting later.
 - **Status announcements** (setting, **off** by default): node connected or
   disconnected (from `L` diffs), own connect/disconnect/failure, TX timeout,
   incoming text messages, sidetone auto-mute. Rate-limited and merged
@@ -523,7 +528,7 @@ copied in. The asl-client-examples are a protocol reference only.
 | **1 Link (done)** | IAX2 engine + App Auth + μ-law, fixed node, hold-Play PTT, minimal Home screen | Receive from 506316; two-way audio confirmed through 506318 or another node someone can listen on |
 | **2 Audio core (done; Opus untested on a node)** | 48k engine, resamplers, decimators, non-defeatable limiter, jitter buffer, cue tones, all codecs + priority | Filter/limiter tests pass; negotiate each codec on a test node |
 | **3 Navigation (done)** | Quick Connect, favorites (on-device + config.json), node DB + search, recents, step speed-dials, text entry, account entry | Connect to any node without a computer |
-| **4 Views** | Connected Nodes (`L`), Stats, talker display, DTMF page, Undo/Mute/Sample | — |
+| **4 Views (done)** | Connected Nodes (`L`), Stats, talker display, DTMF page, Undo/Mute/Sample | — |
 | **5 Processing** | Gain/EQ/comp on both paths, RNNoise both, AGC incoming, sidetone + gating, duck-on-speaker | CPU within budget |
 | **6 Recording** | 3 modes, sources, Capture buffer, Loop replay | Files import into a Move set |
 | **7 Background & polish** | Background duck, auto-reconnect, TX timeout, announcements, help.json | Screen-reader walkthrough clean |

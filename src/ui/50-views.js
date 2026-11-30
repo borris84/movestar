@@ -51,6 +51,7 @@ function cardNode() {
 
 /* The node the user means by Copy or Shift and a step button. */
 function contextNode() {
+    if (selectedItem().user) return ''; /* a person, not a node */
     return cardNode() || selectedItem().node ||
         (num('link') !== LINK_IDLE ? status.node : '') || settings.node;
 }
@@ -295,7 +296,7 @@ function enterCallsign() {
                 sayNav('A call sign is at least 3 letters and numbers');
                 return false;
             }
-            saveConfig({ callsign: call }, 'Call sign saved, ' + spellCall(call));
+            saveConfig({ callsign: call }, 'Call sign saved, ' + call);
         }
     });
 }
@@ -345,7 +346,7 @@ const ACCOUNT_ITEMS = [
     {
         label: () => 'Call sign',
         value: () => config.callsign || 'Not set',
-        spoken: () => config.callsign ? spellCall(String(config.callsign)) : 'not set',
+        spoken: () => config.callsign ? String(config.callsign).toUpperCase() : 'not set',
         click: () => enterCallsign(),
         silent: true
     },
@@ -474,6 +475,7 @@ const HOME_ITEMS = [
         silent: true
     },
     submenu('Quick connect', QUICK_VIEW),
+    submenu('Link', LINK_VIEW),
     {
         label: () => 'Play PTT',
         value: () => PLAY_MODES[settings.play],

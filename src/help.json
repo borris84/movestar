@@ -25,14 +25,24 @@
         "Play: talk",
         "Bottom pads: talk",
         "Delete: disconnect",
-        "Top track button:",
-        "Quick connect",
+        "Track buttons, from",
+        "the top:",
+        "1 Quick connect",
+        "2 Connected nodes",
+        "3 Statistics",
+        "4 DTMF keypad",
+        "Sample: where am I",
+        "Mute: silence node",
+        "Undo: reconnect",
         "Steps: saved nodes",
         "Copy: add favorite",
         "Back: previous menu,",
         "or from the first",
         "menu, background",
-        "Shift+Back: quit"
+        "Shift+Back: quit",
+        "",
+        "Link in the menu",
+        "reaches these too."
       ]
     },
     {
@@ -50,6 +60,66 @@
         "In Favorites, hold",
         "Shift and turn to",
         "reorder."
+      ]
+    },
+    {
+      "title": "Connected nodes",
+      "lines": [
+        "Everyone linked to",
+        "your node. Mon means",
+        "monitor only. Names",
+        "that are call signs",
+        "are people using",
+        "apps.",
+        "",
+        "Talking asks each",
+        "node whether its",
+        "radio is keyed. App",
+        "users are never",
+        "reported. It asks all",
+        "linked nodes, so at",
+        "most every 10",
+        "seconds."
+      ]
+    },
+    {
+      "title": "Where am I",
+      "lines": [
+        "Sample speaks your",
+        "node, codec and how",
+        "many are linked,",
+        "then who is talking."
+      ]
+    },
+    {
+      "title": "Statistics",
+      "lines": [
+        "Codec, time, data",
+        "sent and received,",
+        "lost audio, buffer",
+        "and round trip.",
+        "",
+        "Data counts include",
+        "network headers."
+      ]
+    },
+    {
+      "title": "DTMF",
+      "lines": [
+        "Pads on the left:",
+        "1 2 3 A",
+        "4 5 6 B",
+        "7 8 9 C",
+        "* 0 # D",
+        "",
+        "Each digit is sent",
+        "at once to your node.",
+        "Or choose with the",
+        "jog and click.",
+        "",
+        "The node decides",
+        "which commands you",
+        "may use."
       ]
     },
     {

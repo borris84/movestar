@@ -29,10 +29,39 @@ typedef struct {
     int codec;     /* mv_codec_id_t in use, or -1 */
     int buffer_ms; /* receive delay target */
     uint32_t event; /* increments whenever link or message changes */
+    unsigned links_version;   /* changes with the node's link list */
+    unsigned who_id;          /* the last finished talker query */
+    int who_result;           /* mv_who_t */
     char node[16];
     char message[96];
     unsigned long tx_frames, rx_frames;
 } mv_status_t;
+
+/* Figures for the statistics screen. Bytes "sent" and "received" count codec
+ * audio; "wire" adds IAX2, UDP and IPv4 headers and all other traffic. */
+typedef struct {
+    uint64_t audio_up, audio_down, wire_up, wire_down;
+    uint64_t total_up, total_down; /* wire bytes since Movestar started */
+    unsigned long packets_up, packets_down, resent;
+    unsigned long frames_down;     /* audio frames received */
+    unsigned late, lost, skipped;
+    int rtt_ms;                    /* -1: not measured yet */
+    int seconds, tx_seconds;       /* of this connection */
+} mv_stats_t;
+
+typedef enum {
+    MV_WHO_NONE = 0,
+    MV_WHO_DONE,
+    MV_WHO_TOO_SOON, /* asked again within MV_WHO_SPACING_MS: earlier answers */
+    MV_WHO_NOT_CONNECTED
+} mv_who_t;
+
+/* A query for who is transmitting goes to every node linked to ours. */
+#define MV_WHO_SPACING_MS 10000
+#define MV_WHO_WAIT_MS 3000
+#define MV_WHO_MAX 64
+#define MV_LINKS_MAX 32768
+#define MV_WHO_TEXT_MAX 1600
 
 typedef struct mv_engine mv_engine_t;
 
@@ -50,6 +79,17 @@ void mv_engine_disconnect(mv_engine_t *e);
  * (why: an mv_release_t, for the log). */
 void mv_engine_mic(mv_engine_t *e, const int16_t *mono, int frames);
 void mv_engine_mic_end(mv_engine_t *e, int why);
+/* audio. Send a DTMF digit (0-9, *, #, A-D) to the connected node. */
+void mv_engine_dtmf(mv_engine_t *e, char digit);
+/* audio. Ask every linked node whether its radio is keyed; id is nonzero. */
+void mv_engine_who(mv_engine_t *e, unsigned id);
+/* audio. The node's link list, e.g. "T2000,R2001", and the answers to the last
+ * talker query, "node,keyed,seconds;...". Both return the length, or -1 if the
+ * text is changing at this moment or does not fit. */
+int mv_engine_links(mv_engine_t *e, char *out, size_t cap, unsigned *version);
+int mv_engine_who_answers(mv_engine_t *e, char *out, size_t cap);
+/* audio */
+void mv_engine_stats(mv_engine_t *e, mv_stats_t *out);
 /* audio. Fills mono with received audio, padded with silence. */
 void mv_engine_speaker(mv_engine_t *e, int16_t *mono, int frames);
 /* audio */

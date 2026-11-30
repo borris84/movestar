@@ -78,6 +78,11 @@ class Client:
         reply = self.p.stdout.readline().strip()
         return dict(kv.split("=", 1) for kv in reply.split(";") if "=" in kv)
 
+    def get(self, key):
+        self.p.stdin.write(f"get {key}\n")
+        self.p.stdin.flush()
+        return self.p.stdout.readline().rstrip("\n")
+
     def config(self, codecs):
         """Codec list in priority order; key sounds on, end sound off."""
         Client.revision += 1
@@ -169,6 +174,7 @@ def main():
             if "RPT_ALINKS" in ast("rpt xnode 1999"):
                 break
             time.sleep(1)
+        link_tests(ip)
         codec_tests(ip)
     finally:
         with open(os.path.join(OUT, "node.log"), "w") as f:
@@ -242,6 +248,86 @@ def hear(c, name, hz=440):
         if level > best:
             best, purity = level, level / max(total, 1)
     return best, purity, clean
+
+
+def link_tests(ip):
+    print("linked nodes, talker query, DTMF, statistics and mute")
+    c = Client(ip)
+    c.config("ulaw")
+    c.cmd("connect 1999")
+    s = c.until(lambda s: s.get("ready") == "1", 30)
+    check("connects", s.get("ready") == "1", s.get("msg"))
+    c.cmd("run 1500")
+    check("the node has no other links yet", c.get("links").endswith("|"), c.get("links"))
+
+    # *3 <node>: connect in transceive mode, entered as DTMF from our app link
+    for digit in "*31998":
+        c.cmd(f"dtmf {digit}")
+        c.cmd("run 250")
+    s = c.until(lambda s: "1998" in c.get("links"), 15)
+    check("DTMF command makes the node link to 1998", "T1998" in c.get("links"),
+          f"{c.get('links')} / {ast('rpt nodes 1999').split()[-1:]}")
+    check("status says the list changed", int(c.cmd("run 100").get("ls", "0")) > 0)
+
+    c.cmd("run 4000")  # the connection announcements
+    c.cmd("who 1")
+    s = c.until(lambda s: s.get("wq") == "1", 8)
+    answers = dict((a.split(",")[0], a.split(",")[1:]) for a in c.get("who").split(";") if a)
+    check("talker query finishes", s.get("wr") == "1", s.get("wr"))
+    check("both nodes answer", {"1999", "1998"} <= set(answers), c.get("who"))
+    check("neither radio is keyed", all(a[0] == "0" for a in answers.values()), c.get("who"))
+    c.cmd("who 2")
+    s = c.until(lambda s: s.get("wq") == "2", 3)
+    check("asking again at once is refused, earlier answers kept",
+          s.get("wr") == "2" and "1998" in c.get("who"), f"{s.get('wr')} {c.get('who')}")
+
+    c.cmd("mic 700 20000")
+    c.cmd("key 900")
+    c.cmd("run 2000")
+    c.cmd("key 0")
+    c.cmd("run 1000")
+    ast("rpt playback 1999 /out/t440")
+    c.cmd("run 6000")
+    stats = dict(kv.split("=") for kv in c.get("stats").split(";"))
+    up, down = int(stats["au"]), int(stats["ad"])
+    check("counts audio sent", 12000 < up < 20000, f"{up} bytes for 2 s of mu-law")
+    check("counts audio received", down > 16000, f"{down} bytes")
+    check("wire totals include headers",
+          int(stats["wu"]) > up + 28 * int(stats["pu"]) and int(stats["wd"]) > down,
+          f"{stats['wu']} up, {stats['wd']} down")
+    check("measures the round trip", 0 <= int(stats["rtt"]) < 500, stats["rtt"])
+    check("times the connection and transmission",
+          int(stats["secs"]) > 15 and stats["txs"] in ("1", "2"),
+          f"{stats['secs']} s, {stats['txs']} s keyed")
+
+    s = c.cmd("mute 1")
+    check("reports mute", s.get("mu") == "1")
+    c.cmd("run 5000")
+    c.cmd("rec /out/speaker.raw")
+    ast("rpt playback 1999 /out/t440")
+    for _ in range(40):
+        c.cmd("run 250")
+    c.cmd("rec off")
+    peak = max((abs(v) for v in samples(os.path.join(OUT, "speaker.raw"))[22050:]), default=0)
+    check("muted: nothing from the node", peak < 50, f"peak {peak}")
+    c.cmd("mute 0")
+    level, ratio, windows = hear(c, "t440")
+    check("unmuted: heard again", windows >= 3, f"{windows} clean half seconds")
+
+    for digit in "*11998":
+        c.cmd(f"dtmf {digit}")
+        c.cmd("run 250")
+    s = c.until(lambda s: "1998" not in c.get("links"), 45)
+    check("DTMF command drops the link again", "1998" not in c.get("links"), c.get("links"))
+
+    c.cmd("disconnect")
+    c.cmd("run 1500")
+    check("the list is cleared on disconnect", c.get("links").endswith("|"), c.get("links"))
+    kept = dict(kv.split("=") for kv in c.get("stats").split(";"))
+    check("figures stay readable afterwards, and in the totals",
+          int(kept["au"]) == up and int(kept["tu"]) == int(kept["wu"]),
+          f"{kept['au']} {kept['tu']} {kept['wu']}")
+    c.close()
 
 
 def codec_tests(ip):

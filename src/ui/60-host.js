@@ -16,8 +16,13 @@ function updateLeds(force) {
     const ready = !!num('ready');
     const busy = num('link') !== LINK_IDLE;
     if (!entry) { /* otherwise the pads belong to the keyboard */
-        const pad = tx ? Red : num('rx') ? Green : ready ? DarkGrey : Black;
-        PTT_PADS.forEach((note) => setLED(note, pad, force));
+        const keypad = !!frame().view.keypad;
+        const ptt = tx ? Red : num('rx') ? Green : ready ? DarkGrey : Black;
+        for (let note = 68; note <= 99; note++) {
+            const color = keypad ? (DTMF_PADS[note] ? White : Black)
+                : PTT_PADS.indexOf(note) >= 0 ? ptt : Black;
+            setLED(note, color, force);
+        }
     }
     for (let slot = 1; slot <= STEP_COUNT; slot++) {
         const node = entry ? '' : speedDials[slot];
@@ -31,7 +36,12 @@ function updateLeds(force) {
     setButtonLED(MovePlay, tx ? WhiteLedBright : ready && !entry ? WhiteLedDim : WhiteLedOff,
         force);
     setButtonLED(MoveDelete, busy || entry ? WhiteLedDim : WhiteLedOff, force);
-    setButtonLED(MoveRow1, entry ? Black : AzureBlue, force);
+    [MoveRow1, MoveRow2, MoveRow3, MoveRow4].forEach((button) =>
+        setButtonLED(button, entry ? Black : AzureBlue, force));
+    setButtonLED(MoveSample, entry ? Black : LightGrey, force);
+    setButtonLED(MoveMute, entry ? WhiteLedOff : muted ? WhiteLedBright : WhiteLedDim, force);
+    setButtonLED(MoveUndo, !entry && !busy && recents.length ? WhiteLedDim : WhiteLedOff,
+        force);
     setButtonLED(MoveCopy, entry ? WhiteLedOff : WhiteLedDim, force);
     setButtonLED(MoveLeft, entry ? WhiteLedDim : WhiteLedOff, force);
     setButtonLED(MoveRight, entry ? WhiteLedDim : WhiteLedOff, force);
@@ -45,8 +55,8 @@ function draw() {
     const view = frame().view;
     selectedItem(); /* keeps the selection inside a list that shrank */
     clear_screen();
-    drawMenuHeader(view.title(), num('tx') !== TX_IDLE ? 'TX' : num('rx') ? 'RX'
-        : num('ready') && stack.length === 1 ? codecName(status.codec) : '');
+    drawMenuHeader(view.title(), num('tx') !== TX_IDLE ? 'TX' : muted ? 'MUTE'
+        : num('rx') ? 'RX' : num('ready') && stack.length === 1 ? codecName(status.codec) : '');
     drawMenuList({
         items: items(),
         selectedIndex: frame().selected,
@@ -80,6 +90,7 @@ globalThis.init = function () {
     autoChecked = false;
     later = null;
     speechUntil = 0;
+    resetLinkState();
     requestId = Date.now() % 1000000000; /* never what a new DSP reports */
     configText = '';
     useConfig({});
@@ -136,6 +147,12 @@ globalThis.tick = function () {
     }
 };
 
+/* A button that opens a view from anywhere. */
+function fromHome(open) {
+    goHomeQuiet();
+    open();
+}
+
 function turnWheel(step) {
     const item = selectedItem();
     if (shiftHeld && item.move) {
@@ -164,6 +181,8 @@ globalThis.onMidiMessageInternal = function (data) {
         const down = type === 0x90 && data[2] > 0;
         if (note >= MoveStep1 && note < MoveStep1 + STEP_COUNT) {
             if (down) stepPress(note - MoveStep1 + 1, shiftHeld);
+        } else if (frame().view.keypad) {
+            if (down && DTMF_PADS[note]) sendDigit(DTMF_PADS[note]);
         } else if (PTT_PADS.indexOf(note) >= 0) {
             if (down) pttPress('pad', note);
             else pttRelease('pad', note);
@@ -185,8 +204,19 @@ globalThis.onMidiMessageInternal = function (data) {
     } else if (cc === MoveDelete) {
         disconnect();
     } else if (cc === MoveRow1) {
-        goHomeQuiet();
-        openView(QUICK_VIEW);
+        fromHome(() => openView(QUICK_VIEW));
+    } else if (cc === MoveRow2) {
+        fromHome(() => openView(NODES_VIEW));
+    } else if (cc === MoveRow3) {
+        fromHome(() => openView(STATS_VIEW));
+    } else if (cc === MoveRow4) {
+        fromHome(openDtmf);
+    } else if (cc === MoveSample) {
+        fromHome(openWhere);
+    } else if (cc === MoveUndo) {
+        reconnect();
+    } else if (cc === MoveMute) {
+        setMute(!muted);
     } else if (cc === MoveCopy) {
         const node = contextNode();
         if (node) addFavorite(node);

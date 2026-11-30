@@ -13,7 +13,8 @@
  */
 
 import { MoveBack, MoveMainButton, MoveMainKnob, MovePlay, MoveDelete, MoveShift, MovePad1,
-    MoveRow1, MoveCopy, MoveLeft, MoveRight, MoveStep1,
+    MoveRow1, MoveRow2, MoveRow3, MoveRow4, MoveCopy, MoveLeft, MoveRight, MoveStep1,
+    MoveUndo, MoveMute, MoveSample,
     Black, DarkGrey, LightGrey, White, Red, Green, Blue, Purple, AzureBlue,
     WhiteLedOff, WhiteLedDim, WhiteLedBright }
     from '/data/UserData/schwung/shared/constants.mjs';
@@ -86,13 +87,17 @@ function speakDigits(text) {
     return String(text).split('').join(' ');
 }
 
-/* Call signs are read letter by letter; anything else in that field as words. */
-function spellCall(call) {
-    const looksLikeOne = /^[A-Za-z0-9\/-]{3,10}$/.test(call) && /\d/.test(call) &&
-        /[A-Za-z]/.test(call);
-    if (!looksLikeOne) return call;
-    return call.toUpperCase().split('').map((c) =>
-        c === '/' ? 'slash' : c === '-' ? 'dash' : c).join(' ');
+/* A call sign goes to the speech engine as one word in capitals, which it reads
+ * far better than separate letters. Node numbers are the opposite: digit by
+ * digit (speakDigits). The pattern is a prefix, a number and a suffix, with an
+ * optional "/P" or "-P". */
+const CALL_SIGN =
+    /^([A-Z]{1,2}|[0-9][A-Z]|[A-Z][0-9])[0-9]{1,4}[A-Z]{1,4}([\/-][A-Z0-9]{1,4})?$/i;
+
+/* Capitalise any call signs among the words of a text. */
+function speakCalls(text) {
+    return String(text).split(' ')
+        .map((word) => CALL_SIGN.test(word) ? word.toUpperCase() : word).join(' ');
 }
 
 function labelFor(node) {
@@ -115,9 +120,9 @@ function nodeText(node) {
 function speakNode(node) {
     const parts = ['node ' + speakDigits(node)];
     const call = callOf(node);
-    if (call) parts.push(spellCall(call));
+    if (call) parts.push(speakCalls(call));
     const label = labelFor(node);
-    if (label && label.toUpperCase() !== call.toUpperCase()) parts.push(label);
+    if (label && label.toUpperCase() !== call.toUpperCase()) parts.push(speakCalls(label));
     return parts.join(', ');
 }
 
@@ -376,6 +381,7 @@ function pollStatus() {
     if (num('cfg') !== configRevision) send('config', configString());
     else autoUpdateDirectory();
     checkRequests();
+    pollLink();
     if (!seen) {
         seen = { ev: num('ev'), ready: num('ready'), rel: num('rel'), link: num('link') };
         return;
@@ -405,7 +411,7 @@ function pollStatus() {
         if (seen.ready) {
             addRecent(status.node);
             say('Connected to ' + speakNode(status.node) + ', ' +
-                codecName(status.codec, true));
+                codecName(status.codec, true) + (muted ? ', muted' : ''));
         }
     }
 }

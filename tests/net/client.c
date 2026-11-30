@@ -78,6 +78,15 @@ int main(void) {
         else if (strcmp(cmd, "stall") == 0) stalled = atoi(arg);
         else if (strcmp(cmd, "mic") == 0) sscanf(arg, "%lf %lf", &mic_hz, &mic_amp);
         else if (strcmp(cmd, "run") == 0) run(atoi(arg));
+        else if (strcmp(cmd, "dtmf") == 0 || strcmp(cmd, "who") == 0 || strcmp(cmd, "mute") == 0)
+            api->set_param(inst, cmd, arg);
+        else if (strcmp(cmd, "get") == 0) { /* replies with that parameter instead */
+            static char value[40000];
+            if (api->get_param(inst, arg, value, sizeof(value)) < 0) value[0] = '\0';
+            printf("%s\n", value);
+            fflush(stdout);
+            continue;
+        }
         else if (strcmp(cmd, "rec") == 0) {
             if (rec) fclose(rec);
             rec = strcmp(arg, "off") ? fopen(arg, "wb") : NULL;
