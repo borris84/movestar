@@ -30,6 +30,11 @@ jobs:
             exit 1
           fi
 
+      # The memory checker in the test build crashes at random where the kernel
+      # randomizes addresses with more bits than it allows for.
+      - name: Let the memory checker run
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
       - name: Host tests
         run: ./scripts/test.sh --linux
 
