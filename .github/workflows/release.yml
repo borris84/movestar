@@ -1,0 +1,60 @@
+# Pushing a tag v<version> tests, builds and publishes that version, then points
+# release.json on main at it, which is what Schwung Manager reads.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check that the tag matches module.json
+        run: |
+          VERSION=$(node -p "require('./src/module.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match module.json version $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Host tests
+        run: ./scripts/test.sh --linux
+
+      - name: Screen and web page tests
+        run: |
+          node tests/ui/test_ui.mjs
+          node tests/web/test_web.mjs
+
+      - name: Build
+        run: ./scripts/build.sh
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/movestar-module.tar.gz --title "Movestar ${GITHUB_REF_NAME#v}" --generate-notes
+
+      - name: Point release.json at it
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          git fetch origin main
+          git checkout -f -B main origin/main
+          printf '{\n  "version": "%s",\n  "download_url": "https://github.com/%s/releases/download/%s/movestar-module.tar.gz"\n}\n' \
+            "$VERSION" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > release.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add release.json
+          git commit -m "Release $VERSION" || exit 0
+          git push origin main

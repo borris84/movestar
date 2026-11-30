@@ -53,6 +53,9 @@ all "look OK".
 - Movestar's log shows the saved password sealed at launch, and sealed again
   after it was saved on the settings page, with login succeeding after each.
 - The password file on the Move is sealed and private (mode 0600).
+- While connected, two mute commands sent from the web, one without the code and
+  one with a wrong code, were counted as refused and did nothing. The values the
+  web is given held no code.
 
 ## Live checklist
 - [x] Version 0.8.0. Connect, talk, record and change settings as before (all of
@@ -65,4 +68,4 @@ all "look OK".
       them. A favorite added on the Move appears on the page.
 - [ ] Search on the page, and add a result.
 - [x] The page works with your screen reader.
-- [ ] A command sent from the web without the code is refused.
+- [x] A command sent from the web without the code is refused.

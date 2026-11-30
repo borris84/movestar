@@ -51,8 +51,9 @@ printf '{ global: move_plugin_init_v2; local: *; };\n' > "$OBJ/exports.map"
   -o "$OUT/dsp.so" -lpthread -lm -lresolv
 
 mkdir -p "$OUT/licenses"
-cp THIRD_PARTY_LICENSES.md third_party/gsm/COPYRIGHT "$OUT/licenses/"
+cp LICENSE THIRD_PARTY_LICENSES.md third_party/gsm/COPYRIGHT "$OUT/licenses/"
 cp "$RNNOISE/COPYING" "$OUT/licenses/COPYING.rnnoise"
+cp "$OPUS/COPYING" "$OUT/licenses/COPYING.opus"
 cp src/module.json src/settings-schema.json src/help.json "$OUT/"
 # One file: see src/ui/10-core.js.
 cat src/ui/*.js > "$OUT/ui.js"

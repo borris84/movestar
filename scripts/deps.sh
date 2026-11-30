@@ -57,7 +57,7 @@ if [ ! -f "$PREFIX/lib/lib$LIB.a" ] && [ "$LIB" = rnnoise ]; then
   rm -rf "$WORK"
 fi
 
-if [ ! -f "$PREFIX/lib/libopus.a" ] && [ "$LIB" = opus ]; then
+if [ "$LIB" = opus ] && { [ ! -f "$PREFIX/lib/libopus.a" ] || [ ! -f "$PREFIX/COPYING" ]; }; then
   fetch
   (
     cd "$WORK/opus-$VERSION"
@@ -65,6 +65,7 @@ if [ ! -f "$PREFIX/lib/libopus.a" ] && [ "$LIB" = opus ]; then
       --with-pic --disable-doc --disable-extra-programs >"$WORK/configure.log" 2>&1
     make -j4 >"$WORK/make.log" 2>&1
     make install >"$WORK/install.log" 2>&1
+    cp COPYING "$PREFIX/"
   ) || { echo "libopus build failed; see $WORK/*.log" >&2; exit 1; }
   rm -rf "$WORK"
 fi

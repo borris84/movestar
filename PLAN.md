@@ -10,7 +10,8 @@ tried against a node; see `docs/PHASE2-RESULTS.md`. Phase 3 passed live testing
 (`docs/PHASE5-RESULTS.md`). Phase 6 is complete; recordings load into a Move
 set, and a few live checks stay open (`docs/PHASE6-RESULTS.md`). Phase 7 was
 reported good in live use (`docs/PHASE7-RESULTS.md`). Phase 8 is built, with
-live checks pending (`docs/PHASE8-RESULTS.md`). Everything still marked
+the main live checks passed (`docs/PHASE8-RESULTS.md`). Phase 9 releases from
+the user's own GitHub repository. Everything still marked
 **[VERIFY]** needs a hardware or live-network test before code depends on it.
 
 ---
@@ -205,7 +206,7 @@ interactive tool destroys the parked DSP, even a tool with no DSP of its own (se
 with File Browser). Causes: `startInteractiveTool` tests `dspStat[0] !== -1`,
 which is always true for a missing file, and `exitToolOvertake` always unloads the
 slot and evicts parked tools. Both were still in upstream HEAD on 2026-11-29. A
-fix has to go into Schwung; a draft is in `docs/schwung-pr/`, not submitted. Changing Move sets does not
+fix has to go into Schwung; a draft is kept outside this repository, not submitted. Changing Move sets does not
 disconnect.
 
 ### 2.1 Threads (all inside dsp.so)
